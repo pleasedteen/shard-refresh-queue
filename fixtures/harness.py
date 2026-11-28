@@ -147,10 +147,12 @@ class QueueProcess:
         capacity: int = 4,
         lease_ttl_ms: int = 2000,
         log_path: str | None = None,
+        port: int = 0,
     ):
         self.paths = paths
         self.capacity = capacity
         self.lease_ttl_ms = lease_ttl_ms
+        self.port = port
         self.log_path = log_path or os.path.join(paths.root, "server.log")
         self.proc: subprocess.Popen | None = None
         self.url: str | None = None
@@ -166,7 +168,7 @@ class QueueProcess:
                 "--db", self.paths.db,
                 "--published", self.paths.published,
                 "--staging", self.paths.staging,
-                "--port", "0",
+                "--port", str(self.port),
                 "--capacity", str(self.capacity),
                 "--lease-ttl-ms", str(self.lease_ttl_ms),
                 "--ready-file", self.paths.ready,
@@ -228,6 +230,7 @@ def start_worker(
     build_delay_ms: float = 0.0,
     drain: bool = True,
     job_limit: int | None = None,
+    commit_retry_s: float | None = None,
 ) -> subprocess.Popen:
     cmd = [
         sys.executable, "-m", "refresh_queue", "worker",
@@ -247,6 +250,8 @@ def start_worker(
         cmd += ["--report-file", report_path]
     if build_delay_ms:
         cmd += ["--build-delay-ms", str(build_delay_ms)]
+    if commit_retry_s is not None:
+        cmd += ["--commit-retry-s", str(commit_retry_s)]
     if jobs is not None:
         cmd += ["--jobs", str(jobs)]
     if pause_dir:

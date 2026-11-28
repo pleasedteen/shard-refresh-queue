@@ -45,6 +45,7 @@ def _cmd_worker(args) -> int:
         build_delay_ms=args.build_delay_ms,
         drain=args.drain,
         report_file=args.report_file,
+        commit_retry_s=args.commit_retry_s,
     )
     report = Worker(cfg).run()
     if args.json:
@@ -136,6 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="exit as soon as a claim finds no work")
     w.add_argument("--report-file", default=None,
                    help="atomically write a JSON report after every publication")
+    w.add_argument("--commit-retry-s", type=float, default=20.0,
+                   help="how long to resend a commit whose response was lost")
     w.add_argument("--json", action="store_true")
     w.set_defaults(func=_cmd_worker)
 

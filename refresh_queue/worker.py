@@ -38,6 +38,7 @@ class WorkerConfig:
     build_delay_ms: float = 0.0
     drain: bool = False
     report_file: str | None = None
+    commit_retry_s: float = 20.0
 
 
 @dataclass
@@ -88,6 +89,10 @@ class _Heartbeat:
 
 class _LeaseLostDuringBuild(Exception):
     pass
+
+
+class _CommitUnconfirmed(Exception):
+    """The commit's outcome could not be confirmed within the retry budget."""
 
 
 class Worker:
@@ -157,6 +162,36 @@ class Worker:
             self._flush_report()
         return self.stats
 
+    def _commit_with_confirmation(self, token: str, staged: str) -> dict:
+        """Send the commit, resending the *same* request if the response is lost.
+
+        Commits are idempotent per lease on the queue side, so resending is
+        safe: whichever attempt took effect first is the answer every resend
+        returns — even if the queue was restarted or a newer version was
+        published for the shard in the meantime.  Only definitive answers
+        (success, or 404/410/422 rejections) stop the resend loop; timeouts,
+        connection resets and 5xx are retried until the retry budget is spent.
+        """
+        deadline = time.monotonic() + self.cfg.commit_retry_s
+        delay = 0.05
+        last_error: Exception | None = None
+        while True:
+            try:
+                return self.client.commit(token, staged)
+            except ClientError as e:
+                if e.status in (404, 410, 422):
+                    raise  # definitive answer; resending would not change it
+                last_error = e
+            except Exception as e:  # timeout / connection reset / queue down
+                last_error = e
+            if time.monotonic() >= deadline:
+                raise _CommitUnconfirmed(
+                    f"commit not confirmed within {self.cfg.commit_retry_s:.0f}s "
+                    f"(last error: {last_error})"
+                )
+            time.sleep(delay)
+            delay = min(delay * 2.0, 0.5)
+
     def _run_lease(self, lease: dict) -> None:
         token = lease["token"]
         shard_id = lease["shard_id"]
@@ -185,7 +220,7 @@ class Worker:
                 )
                 lost = hb.lost.is_set()
                 if not lost:
-                    result = self.client.commit(token, staged)
+                    result = self._commit_with_confirmation(token, staged)
                     self.stats.published.append(
                         {
                             "worker": self.cfg.worker_id,
@@ -203,6 +238,9 @@ class Worker:
                     return
         except _LeaseLostDuringBuild:
             sys.stderr.write(f"[{self.cfg.worker_id}] lease lost during build of {shard_id}\n")
+            lost = True
+        except _CommitUnconfirmed as e:
+            sys.stderr.write(f"[{self.cfg.worker_id}] commit outcome unknown for {shard_id}: {e}\n")
             lost = True
         except ClientError as e:
             if e.status == 410:

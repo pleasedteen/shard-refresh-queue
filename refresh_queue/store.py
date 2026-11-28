@@ -19,6 +19,12 @@ Design notes
   duplicate/replayed notifications never create duplicate work and a request
   covered by an already-published version is answered "satisfied" without
   creating a lease.
+* A *commit record* (``commits``) makes committing idempotent per lease: the
+  first commit that takes effect records its outcome under the lease token.
+  A resent commit (lost response, queue restart, or a newer version published
+  for the same shard in the meantime) is answered with the recorded outcome
+  and never overwrites or deletes the published index.  Because records live
+  in SQLite, they survive a SIGKILLed queue process.
 """
 
 from __future__ import annotations
@@ -56,6 +62,16 @@ CREATE TABLE IF NOT EXISTS leases (
     version             INTEGER NOT NULL,
     worker_id           TEXT NOT NULL,
     expires_ms          INTEGER NOT NULL,
+    created_ms          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS commits (
+    token               TEXT PRIMARY KEY,
+    shard_id            TEXT NOT NULL,
+    version             INTEGER NOT NULL,
+    status              TEXT NOT NULL,
+    published_version   INTEGER NOT NULL,
+    accepted_version    INTEGER NOT NULL,
     created_ms          INTEGER NOT NULL
 );
 
@@ -170,6 +186,18 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+def fsync_dir(path: str) -> None:
+    """fsync a directory so a rename inside it is durable across crashes."""
+    try:
+        dfd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
 def atomic_publish(
     src_tmp: str, dest_dir: str, shard_id: str, version: int, tag: str
 ) -> tuple[str, int, str]:
@@ -182,15 +210,7 @@ def atomic_publish(
     os.makedirs(dest_dir, exist_ok=True)
     final = os.path.join(dest_dir, f"{shard_id}-v{version}-{tag}.idx")
     os.replace(src_tmp, final)
-    # fsync directory so the rename is durable across crashes.
-    try:
-        dfd = os.open(dest_dir, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
+    fsync_dir(dest_dir)
     return final, os.path.getsize(final), file_sha256(final)
 
 

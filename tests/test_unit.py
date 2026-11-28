@@ -15,6 +15,7 @@ from fixtures.harness import expected_postings, generate_source, index_postings
 from refresh_queue.core import RefreshQueue
 from refresh_queue.errors import LeaseLost, NotFound, RequestRejected
 from refresh_queue.index_builder import build_index
+from refresh_queue.store import file_sha256
 
 
 class QueueTestBase(unittest.TestCase):
@@ -253,6 +254,116 @@ class PublicationTests(QueueTestBase):
         stats = build_index(src, "a", 2, os.path.join(self.tmp, "big.idx"), chunk_size=7)
         self.assertLessEqual(stats.max_buffer_postings, 7)
         self.assertGreater(stats.runs, 1)
+
+
+class CommitIdempotencyTests(QueueTestBase):
+    def test_resent_commit_confirms_original_result(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        staged = os.path.join(self.tmp, "staging", f"{lease.token[:8]}-a.part")
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        res1 = self.q.commit(lease.token, staged)
+        # The response is lost; the worker resends the original commit.  The
+        # staged file is already moved, yet the resend confirms the outcome.
+        self.assertFalse(os.path.exists(staged))
+        res2 = self.q.commit(lease.token, staged)
+        self.assertEqual(res1, res2)
+        info = self.q.get_published("a")
+        self.assertTrue(os.path.isfile(info["path"]))
+        self.assertEqual(index_postings(info["path"]), expected_postings(self.source, "a", 1))
+
+    def test_concurrent_duplicate_commits_only_one_takes_effect(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        # Two different artifacts for the same lease (same postings, different
+        # block layout, hence different bytes).
+        s1 = os.path.join(self.tmp, "staging", f"{lease.token[:8]}-a-one.part")
+        s2 = os.path.join(self.tmp, "staging", f"{lease.token[:8]}-a-two.part")
+        build_index(self.source, "a", 1, s1, chunk_size=16)
+        build_index(self.source, "a", 1, s2, chunk_size=64)
+        results: list[dict] = []
+        barrier = threading.Barrier(2)
+
+        def commit(path: str) -> None:
+            barrier.wait()
+            results.append(self.q.commit(lease.token, path))
+
+        threads = [threading.Thread(target=commit, args=(p,)) for p in (s1, s2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # Both callers observe the same recorded outcome...
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0]["status"], "published")
+        # ...and the published index was neither overwritten nor deleted.
+        info = self.q.get_published("a")
+        self.assertTrue(os.path.isfile(info["path"]))
+        self.assertEqual(file_sha256(info["path"]), info["sha256"])
+        self.assertEqual(index_postings(info["path"]), expected_postings(self.source, "a", 1))
+
+    def test_commit_record_survives_restart(self):
+        q = self.make_queue(ttl=5000)
+        q.submit("r1", "a", 1)
+        lease = q.claim("w1")
+        staged = os.path.join(self.tmp, "staging", f"{lease.token[:8]}-a.part")
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        res1 = q.commit(lease.token, staged)
+        q.store.close()
+        # After a restart the resent commit still confirms the original result.
+        q2 = self.make_queue(ttl=5000)
+        self.assertEqual(q2.commit(lease.token, staged), res1)
+        q2.store.close()
+
+    def test_resent_commit_after_newer_version_published(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        self.q.submit("r2", "a", 2)  # target rises during the build
+        staged = os.path.join(self.tmp, "staging", f"{lease.token[:8]}-a.part")
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        res1 = self.q.commit(lease.token, staged)
+        self.assertEqual((res1["status"], res1["published_version"]), ("behind", 1))
+        # The shard catches up: a newer version is published by the next lease.
+        lease2 = self.q.claim("w2")
+        self.build_and_commit(self.q, lease2)
+        self.assertEqual(self.q.get_published("a")["version"], 2)
+        # Resending the original commit still confirms *its* result and does
+        # not touch the newer published index.
+        replay = self.q.commit(lease.token, staged)
+        self.assertEqual(replay, res1)
+        self.assertEqual(self.q.get_published("a")["version"], 2)
+
+    def test_commit_adopts_artifact_moved_by_killed_attempt(self):
+        q = self.make_queue(ttl=5000)
+        q.submit("r1", "a", 1)
+        lease = q.claim("w1")
+        staged = os.path.join(self.tmp, "staging", f"{lease.token[:8]}-a.part")
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        # Simulate a kill after the artifact was moved into the published dir
+        # but before the database transaction committed.
+        final = os.path.join(self.tmp, "published", f"a-v1-{lease.token[:12]}.idx")
+        os.replace(staged, final)
+        res = q.commit(lease.token, staged)
+        self.assertEqual(res["status"], "published")
+        self.assertEqual(q.get_published("a")["path"], final)
+        self.assertEqual(index_postings(final), expected_postings(self.source, "a", 1))
+        q.store.close()
+
+    def test_unsuccessful_expired_commit_stays_rejected(self):
+        q = self.make_queue(ttl=250)
+        q.submit("r1", "a", 1)
+        lease = q.claim("w1")
+        staged = os.path.join(self.tmp, "staging", f"{lease.token[:8]}-a.part")
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        time.sleep(0.35)  # lease expires without a successful commit
+        with self.assertRaises(LeaseLost):
+            q.commit(lease.token, staged)
+        # Resending it is still rejected: no outcome was ever recorded.
+        with self.assertRaises(LeaseLost):
+            q.commit(lease.token, staged)
+        self.assertEqual(q.get_shard_state("a")["published_version"], -1)
+        q.store.close()
 
 
 class PersistenceTests(QueueTestBase):

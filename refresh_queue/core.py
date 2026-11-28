@@ -20,7 +20,7 @@ from .errors import (
     NotFound,
     RequestRejected,
 )
-from .store import Store, atomic_publish, fsync_file, now_ms
+from .store import Store, file_sha256, fsync_dir, fsync_file, now_ms
 
 
 @dataclass(frozen=True)
@@ -330,27 +330,80 @@ class RefreshQueue:
     def stage_path(self, shard_id: str, token: str) -> str:
         return os.path.join(self.staging_dir, f"{token[:8]}-{shard_id}.part")
 
+    def _final_path(self, shard_id: str, version: int, token: str) -> str:
+        """Deterministic published-file name for one lease attempt.
+
+        Because the name is a pure function of the lease, a commit that is
+        retried after a crash can find (and adopt) the artifact its previous
+        attempt had already moved into place.
+        """
+        return os.path.join(
+            self.published_dir, f"{shard_id}-v{version}-{token[:12]}.idx"
+        )
+
     def commit(self, token: str, staged_path: str) -> dict[str, Any]:
         """Publish a staged index for the lease's pinned version.
 
-        The lease must still exist, unexpired and with the same token.  The
-        pinned version is always >= the target we were asked to reach, but if a
-        newer target arrived while rebuilding we still publish this result and
-        the shard stays behind, to be picked up again.
+        Committing is **idempotent per lease**.  The whole decision runs in a
+        single write transaction: if this lease already committed, the
+        recorded outcome is returned unchanged and neither the published index
+        nor the staging area is touched.  Otherwise the artifact is moved into
+        place, the shard row is updated and the outcome is recorded — all
+        atomically with respect to other commits of the same lease, so when
+        several artifacts are committed concurrently only the first one takes
+        effect and later requests can never overwrite or delete the published
+        index.
+
+        A worker whose commit response was lost can therefore simply resend
+        the original commit: it gets the original outcome back, even if the
+        queue was restarted or a newer version was published for the shard in
+        the meantime.  A commit that never took effect and whose lease is gone
+        is still rejected with 410.
+
+        The pinned version is always >= the target we were asked to reach, but
+        if a newer target arrived while rebuilding we still publish this
+        result and the shard stays behind, to be picked up again.
         """
         staged_path = os.path.abspath(staged_path)
-
-        # Lease validity is checked *before* the artifact so that a late commit
-        # always reports the real reason (lease gone) even if its staging file
-        # has already been reaped.
-        with self.store.read_tx() as conn:
-            lease = conn.execute(
-                "SELECT * FROM leases WHERE token = ?", (token,)
+        with self.store.write_tx() as conn:
+            recorded = conn.execute(
+                "SELECT * FROM commits WHERE token = ?", (token,)
             ).fetchone()
-            if lease is None:
-                raise LeaseLost("lease no longer valid")
-            if lease["expires_ms"] <= now_ms():
-                raise LeaseLost("lease expired")
+            if recorded is not None:
+                result = {
+                    "shard_id": recorded["shard_id"],
+                    "version": recorded["version"],
+                    "published_version": recorded["published_version"],
+                    "accepted_version": recorded["accepted_version"],
+                    "status": recorded["status"],
+                }
+            else:
+                result = self._commit_fresh(conn, token, staged_path)
+        # Any other staged artifact carrying this lease's prefix (e.g. a
+        # duplicate build that lost the race) is now unreachable.  Reap it
+        # outside the write lock; the published index is never touched.
+        self._discard_staging(token)
+        return result
+
+    def _commit_fresh(
+        self, conn: sqlite3.Connection, token: str, staged_path: str
+    ) -> dict[str, Any]:
+        """First (effectful) commit attempt for a lease, inside the write tx."""
+        # Lease validity is checked *before* the artifact so that a late
+        # commit always reports the real reason (lease gone) even if its
+        # staging file has already been reaped.
+        now = now_ms()
+        lease = conn.execute(
+            "SELECT * FROM leases WHERE token = ?", (token,)
+        ).fetchone()
+        if lease is None:
+            raise LeaseLost("lease no longer valid")
+        if lease["expires_ms"] <= now:
+            raise LeaseLost("lease expired")
+
+        shard_id = lease["shard_id"]
+        version = lease["version"]
+        final_path = self._final_path(shard_id, version, token)
 
         # A commit may only publish an artifact produced for this very lease:
         # the staging file name is prefixed with the lease token prefix, and it
@@ -360,79 +413,84 @@ class RefreshQueue:
             raise InvalidArtifact("staged artifact must live in the staging directory")
         if not os.path.basename(staged_path).startswith(token[:8] + "-"):
             raise InvalidArtifact("staged artifact does not belong to this lease")
-        if not os.path.isfile(staged_path):
+
+        if os.path.isfile(staged_path):
+            fsync_file(staged_path)
+            os.replace(staged_path, final_path)
+            fsync_dir(self.published_dir)
+        elif os.path.isfile(final_path):
+            # A previous attempt of this same commit was killed after moving
+            # the artifact but before the transaction committed.  Adopt the
+            # moved file so the retried commit still succeeds.
+            fsync_file(final_path)
+            fsync_dir(self.published_dir)
+        else:
             raise InvalidArtifact("staged artifact is missing")
 
-        fsync_file(staged_path)
-        shard_id = lease["shard_id"]
-        version = lease["version"]
-        tag = token[:12]
-        final_path, size, digest = atomic_publish(
-            staged_path, self.published_dir, shard_id, version, tag
+        size = os.path.getsize(final_path)
+        digest = file_sha256(final_path)
+
+        cur = conn.execute(
+            """
+            UPDATE shards
+               SET published_version = ?,
+                   published_path = ?,
+                   published_size = ?,
+                   published_sha256 = ?,
+                   updated_ms = ?
+             WHERE shard_id = ?
+               AND published_version < ?
+            """,
+            (version, final_path, size, digest, now, shard_id, version),
         )
-
-        with self.store.write_tx() as conn:
-            # Re-check validity inside the transaction; another process may
-            # have taken over between our read and this write.
-            now = now_ms()
-            fresh = conn.execute(
-                "SELECT * FROM leases WHERE token = ? AND shard_id = ?",
-                (token, shard_id),
-            ).fetchone()
-            if fresh is None or fresh["expires_ms"] <= now:
-                # Publication lost the race; remove the artifact so only
-                # published rows are ever queryable.
+        row = self._get_shard(conn, shard_id)
+        if cur.rowcount == 0:
+            # A newer version is already published (e.g. a racing queue
+            # process committed it first).  Our artifact is an unreferenced
+            # orphan and is removed; the published file itself is never
+            # touched.
+            status = "superseded"
+            if row["published_path"] != final_path:
                 try:
                     os.unlink(final_path)
                 except OSError:
                     pass
-                raise LeaseLost("lease expired before commit was accepted")
-
-            cur = conn.execute(
-                """
-                UPDATE shards
-                   SET published_version = ?,
-                       published_path = ?,
-                       published_size = ?,
-                       published_sha256 = ?,
-                       updated_ms = ?
-                 WHERE shard_id = ?
-                   AND published_version < ?
-                """,
-                (version, final_path, size, digest, now, shard_id, version),
+        else:
+            status = (
+                "published"
+                if row["published_version"] >= row["accepted_version"]
+                else "behind"
             )
-            if cur.rowcount == 0:
-                # A newer version was already published by a racing commit;
-                # discard this older artifact.
-                try:
-                    os.unlink(final_path)
-                except OSError:
-                    pass
-                row = self._get_shard(conn, shard_id)
-                conn.execute("DELETE FROM leases WHERE token = ?", (token,))
-                return {
-                    "shard_id": shard_id,
-                    "version": version,
-                    "published_version": row["published_version"],
-                    "accepted_version": row["accepted_version"],
-                    "status": "superseded",
-                }
-
-            conn.execute("DELETE FROM leases WHERE token = ?", (token,))
-            row = self._get_shard(conn, shard_id)
             # Mark any requests for this shard covered by this version.
             conn.execute(
                 "UPDATE requests SET satisfied_by = ?"
                 " WHERE shard_id = ? AND version <= ? AND satisfied_by IS NULL",
                 (version, shard_id, version),
             )
-            return {
-                "shard_id": shard_id,
-                "version": version,
-                "published_version": row["published_version"],
-                "accepted_version": row["accepted_version"],
-                "status": "published" if row["published_version"] >= row["accepted_version"] else "behind",
-            }
+        conn.execute("DELETE FROM leases WHERE token = ?", (token,))
+        # Record the outcome so a resent commit confirms it instead of
+        # touching the index again.  The record survives queue restarts.
+        conn.execute(
+            "INSERT INTO commits(token, shard_id, version, status,"
+            " published_version, accepted_version, created_ms)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (
+                token,
+                shard_id,
+                version,
+                status,
+                row["published_version"],
+                row["accepted_version"],
+                now,
+            ),
+        )
+        return {
+            "shard_id": shard_id,
+            "version": version,
+            "published_version": row["published_version"],
+            "accepted_version": row["accepted_version"],
+            "status": status,
+        }
 
     # ------------------------------------------------------------------
     # Queries / introspection
