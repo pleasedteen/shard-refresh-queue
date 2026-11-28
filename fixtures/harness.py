@@ -221,6 +221,7 @@ def start_worker(
     source_root: str,
     worker_id: str,
     chunk_size: int = 512,
+    batch_size: int | None = None,
     jobs: int | None = None,
     idle_timeout: float = 30.0,
     pause_dir: str | None = None,
@@ -239,6 +240,8 @@ def start_worker(
         "--idle-timeout", str(idle_timeout),
         "--json",
     ]
+    if batch_size is not None:
+        cmd += ["--batch-size", str(batch_size)]
     if drain:
         cmd.append("--drain")
     if job_limit is not None:

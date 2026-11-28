@@ -255,6 +255,161 @@ class PublicationTests(QueueTestBase):
         self.assertGreater(stats.runs, 1)
 
 
+class BuildProgressTests(QueueTestBase):
+    """Queue-acked batch progress, resume and stale-write rejection."""
+
+    def _run_file(self, token: str, batch: int) -> str:
+        path = os.path.join(
+            self.tmp, "staging", f"{token[:8]}-b{batch:08d}.jsonl"
+        )
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('["term","doc",1]\n')
+        return path
+
+    def test_progress_is_confirmed_in_order_and_idempotent(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        p0 = self._run_file(lease.token, 0)
+        out = self.q.confirm_progress(lease.token, 0, 10, 30, p0)
+        self.assertEqual((out["confirmed_batches"], out["confirmed_docs"]), (1, 10))
+        # Replaying the same batch confirmation is idempotent.
+        again = self.q.confirm_progress(lease.token, 0, 10, 30, p0)
+        self.assertEqual(again["confirmed_docs"], 10)
+        # Out-of-order batches are refused.
+        p2 = self._run_file(lease.token, 2)
+        with self.assertRaises(Exception):
+            self.q.confirm_progress(lease.token, 2, 30, 30, p2)
+        p1 = self._run_file(lease.token, 1)
+        out = self.q.confirm_progress(lease.token, 1, 20, 30, p1)
+        self.assertEqual(out["confirmed_batches"], 2)
+        # Replaying an *earlier* batch after later ones were acked is still
+        # idempotent and must not move the counters in either direction.
+        replay = self.q.confirm_progress(lease.token, 0, 10, 30, p0)
+        self.assertEqual((replay["confirmed_batches"], replay["confirmed_docs"]), (2, 20))
+        # The progress is readable through the lease and via shard state.
+        self.assertEqual(self.q.get_progress(lease.token)["confirmed_docs"], 20)
+        self.assertEqual(
+            self.q.get_shard_state("a")["progress"]["confirmed_batches"], 2
+        )
+
+    def test_expired_lease_cannot_advance_progress(self):
+        q = self.make_queue(ttl=250)
+        q.submit("r1", "a", 1)
+        first = q.claim("w1")
+        p0 = self._run_file(first.token, 0)
+        q.confirm_progress(first.token, 0, 10, 40, p0)
+        # The zombie's next batch file exists before the lease expires.
+        p1 = self._run_file(first.token, 1)
+        time.sleep(0.35)  # lease expires
+        with self.assertRaises(LeaseLost):
+            q.confirm_progress(first.token, 1, 20, 40, p1)
+        # Progress did not move.
+        state = q.get_shard_state("a")
+        self.assertIsNone(state["lease"])
+        self.assertEqual(state["progress"]["confirmed_batches"], 1)
+        # A takeover reuses the confirmed batches for the same version.
+        second = q.claim("w2")
+        self.assertEqual(second.version, 1)
+        prog = q.get_progress(second.token)
+        self.assertEqual(prog["confirmed_docs"], 10)
+        self.assertEqual(os.path.basename(prog["runs"][0]), os.path.basename(p0))
+        # The old token still cannot write after the takeover either.
+        with self.assertRaises(LeaseLost):
+            q.confirm_progress(first.token, 1, 20, 40, p1)
+        q.store.close()
+
+    def test_takeover_at_newer_version_discards_old_progress(self):
+        self.q.submit("r1", "a", 1)
+        v1 = self.q.claim("w1")
+        p0 = self._run_file(v1.token, 0)
+        self.q.confirm_progress(v1.token, 0, 10, 40, p0)
+        self.q.release(v1.token)
+        # New target arrives before the build finishes.
+        self.q.submit("r2", "a", 2)
+        v2 = self.q.claim("w2")
+        self.assertEqual(v2.version, 2)
+        # The v1 progress must not be visible for the v2 lease or shard state.
+        self.assertIsNone(self.q.get_progress(v2.token))
+        self.assertIsNone(self.q.get_shard_state("a")["progress"])
+        # And its run file is reaped as an orphan.
+        self.assertFalse(os.path.exists(p0))
+
+    def test_foreign_run_file_rejected(self):
+        from refresh_queue.errors import InvalidArtifact
+
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        outsider = os.path.join(self.tmp, f"{lease.token[:8]}-b0.jsonl")
+        with open(outsider, "w") as f:
+            f.write("[]\n")
+        with self.assertRaises(InvalidArtifact):
+            self.q.confirm_progress(lease.token, 0, 10, 40, outsider)
+
+    def test_resumed_index_equals_one_shot_index(self):
+        # End-to-end at the queue level: confirm half the batches with one
+        # lease, release, take over with a second lease, and verify the final
+        # published index matches the reference postings.
+        self.q.submit("r1", "a", 2)
+        first = self.q.claim("w1")
+        from refresh_queue.index_builder import (
+            BatchProgress,
+            build_index,
+            build_index_resumable,
+        )
+        staged1 = os.path.join(self.tmp, "staging", f"{first.token[:8]}-a.part")
+        acked = []
+
+        def stop_half(bp: BatchProgress) -> None:
+            acked.append(bp)
+            if len(acked) >= 2:
+                raise RuntimeError("simulated crash")
+
+        try:
+            build_index_resumable(
+                self.source, "a", 2, staged1,
+                token_prefix=first.token[:8], staging_dir=os.path.join(self.tmp, "staging"),
+                chunk_size=8, batch_size=10, on_batch=lambda bp: (
+                    self.q.confirm_progress(
+                        first.token, bp.batch_index, bp.docs_done,
+                        bp.total_docs, bp.run_path
+                    ),
+                    stop_half(bp),
+                )[-1],
+            )
+        except RuntimeError:
+            pass
+        self.q.release(first.token)
+        second = self.q.claim("w2")
+        prog = self.q.get_progress(second.token)
+        self.assertEqual(prog["confirmed_batches"], 2)
+        staged2 = os.path.join(self.tmp, "staging", f"{second.token[:8]}-a.part")
+        stats = build_index_resumable(
+            self.source, "a", 2, staged2,
+            token_prefix=second.token[:8], staging_dir=os.path.join(self.tmp, "staging"),
+            chunk_size=8, batch_size=10,
+            start_docs=prog["confirmed_docs"], confirmed_runs=prog["runs"],
+        )
+        result = self.q.commit(second.token, staged2)
+        self.assertIn(result["status"], ("published", "behind"))
+        info = self.q.get_published("a")
+        self.assertEqual(
+            index_postings(info["path"]), expected_postings(self.source, "a", 2)
+        )
+        # Committing purges the progress rows and their run files.
+        self.assertIsNone(self.q.get_shard_state("a")["progress"])
+        self.assertEqual(stats.docs_read, stats.source_docs - prog["confirmed_docs"])
+
+    def test_publish_purges_progress_and_run_files(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        p0 = self._run_file(lease.token, 0)
+        self.q.confirm_progress(lease.token, 0, 10, 40, p0)
+        self.assertTrue(os.path.exists(p0))
+        self.build_and_commit(self.q, lease)
+        self.assertFalse(os.path.exists(p0))
+        self.assertIsNone(self.q.get_shard_state("a")["progress"])
+
+
 class PersistenceTests(QueueTestBase):
     def test_restart_recovers_targets_publications_and_leases(self):
         q = self.make_queue(ttl=5000)
@@ -299,3 +454,26 @@ class PersistenceTests(QueueTestBase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class MergeAggregationTests(unittest.TestCase):
+    """The run merge must fold identical keys across any number of runs."""
+
+    def test_duplicate_keys_across_three_runs_are_summed(self):
+        import json as _json
+        from refresh_queue.index_builder import _merge_aggregate, _write_run
+
+        tmpd = tempfile.mkdtemp(prefix="rq-merge-")
+        paths = []
+        # The same (term, doc) appears in three separate sorted runs, and each
+        # run also contributes distinct keys.  A naive "compare with previous"
+        # merge loses the third occurrence instead of summing all frequencies.
+        for i, freq in enumerate((1, 2, 3), start=1):
+            p = os.path.join(tmpd, f"run{i}.jsonl")
+            _write_run(p, [("alpha", "d1", freq), ("beta", f"d{i}", 1)])
+            paths.append(p)
+        merged = list(_merge_aggregate(paths))
+        alpha = [p for p in merged if p[0] == "alpha"]
+        self.assertEqual(alpha, [("alpha", "d1", 6)])
+        keys = [(t, d) for t, d, _ in merged]
+        self.assertEqual(len(keys), len(set(keys)))

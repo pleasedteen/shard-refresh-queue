@@ -87,6 +87,30 @@ class QueueClient:
             "POST", f"/v1/leases/{token}/commit", {"staged_path": staged_path}
         )
 
+    def get_progress(self, token: str) -> dict | None:
+        """Queue-acked resume point for the lease's pinned version."""
+        return self._request("POST", f"/v1/leases/{token}/progress").get("progress")
+
+    def confirm_progress(
+        self,
+        token: str,
+        batch_index: int,
+        docs_done: int,
+        total_docs: int,
+        run_path: str,
+    ) -> dict:
+        """Durably confirm one batch; returns the authoritative progress row."""
+        return self._request(
+            "POST",
+            f"/v1/leases/{token}/progress/confirm",
+            {
+                "batch_index": batch_index,
+                "docs_done": docs_done,
+                "total_docs": total_docs,
+                "run_path": run_path,
+            },
+        )["progress"]
+
     def shard(self, shard_id: str) -> dict:
         return self._request("GET", f"/v1/shards/{shard_id}")
 

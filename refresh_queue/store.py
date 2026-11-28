@@ -59,6 +59,27 @@ CREATE TABLE IF NOT EXISTS leases (
     created_ms          INTEGER NOT NULL
 );
 
+-- Queue-acked progress of a large, batched shard build.  A row exists only for
+-- batches the queue has durably confirmed inside a write transaction; the
+-- worker treats the row count as the resume point.  Rows are bound to the
+-- (shard, version) they were produced for and carry the token of the lease
+-- that confirmed them: a late write from an expired/taken-over lease is
+-- rejected before it can touch this table.  ``runs`` is the JSON list of
+-- staging run files holding the confirmed postings, so a takeover (or a queue
+-- restart) can reuse every confirmed batch without re-reading the source.
+CREATE TABLE IF NOT EXISTS build_progress (
+    shard_id            TEXT NOT NULL,
+    version             INTEGER NOT NULL,
+    confirmed_batches   INTEGER NOT NULL,
+    confirmed_docs      INTEGER NOT NULL,
+    total_docs          INTEGER NOT NULL,
+    runs                TEXT NOT NULL,
+    batch_docs          TEXT NOT NULL DEFAULT '[]',
+    last_token          TEXT NOT NULL,
+    updated_ms          INTEGER NOT NULL,
+    PRIMARY KEY (shard_id, version)
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key                 TEXT PRIMARY KEY,
     value               TEXT NOT NULL
@@ -147,8 +168,18 @@ class Store:
     def _init_schema(self) -> None:
         conn = self.conn()
         conn.executescript(SCHEMA)
+        # Forward migrations for databases created by older schema versions.
+        cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(build_progress)").fetchall()
+        }
+        if "batch_docs" not in cols:
+            conn.execute(
+                "ALTER TABLE build_progress ADD COLUMN batch_docs TEXT NOT NULL DEFAULT '[]'"
+            )
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')"
+            "INSERT INTO meta(key, value) VALUES ('schema_version', '2')"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
 
     def close(self) -> None:

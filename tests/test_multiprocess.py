@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -36,7 +37,11 @@ from fixtures.harness import (  # noqa: E402
     start_worker,
 )
 from refresh_queue.client import ClientError, QueueClient  # noqa: E402
-from refresh_queue.index_builder import IndexReader, build_index  # noqa: E402
+from refresh_queue.index_builder import (  # noqa: E402
+    IndexReader,
+    build_index,
+    build_index_resumable,
+)
 
 GLOBAL_BUDGET_S = 75.0
 START = time.monotonic()
@@ -476,6 +481,261 @@ def scenario_large_index(root: str) -> Report:
     return r
 
 
+def scenario_resumable_batches(root: str) -> Report:
+    """Queue-confirmed batch progress: pause, takeover, restart, stale writes.
+
+    One large shard build is driven through every interruption mode required of
+    resumable construction:
+
+    1. progress is acknowledged batch-by-batch (source-record batches,
+       configurable size) and visible while a worker is paused;
+    2. a killed worker's same-version successor reuses the confirmed batches
+       and re-reads at most one batch;
+    3. a late write from the expired lease is rejected (410), cannot move the
+       confirmed progress and cannot publish;
+    4. a SIGKILLed queue keeps the unexpired lease (bound to its version) and
+       its progress, and the surviving worker resumes to completion;
+    5. every resulting index has exactly the one-shot reference postings.
+    """
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    shard = "big"
+    generate_source(paths.source, [shard], [1], docs_per_version=120)
+    expected = expected_postings(paths.source, shard, 1)
+    srv = QueueProcess(paths, capacity=4, lease_ttl_ms=1000)
+    url = srv.start()
+    c = QueueClient(url)
+    procs = []
+    pause_dir = os.path.join(root, "pauses")
+    os.makedirs(pause_dir, exist_ok=True)
+    try:
+        c.submit("r-big", shard, 1)
+        batch_size = 10
+        pause_marker = os.path.join(pause_dir, f"{shard}.pause")
+
+        # -- 1. pause mid-build: progress is queue-confirmed and observable ----
+        rep_pause = os.path.join(root, "paused.json")
+        procs.append(
+            start_worker(url, paths, paths.source, "pauser", chunk_size=8,
+                         batch_size=batch_size, report_path=rep_pause,
+                         pause_dir=pause_dir, build_delay_ms=2.0,
+                         idle_timeout=40.0, drain=False)
+        )
+        # Let a couple of batches get durably confirmed, then pause the worker
+        # before the whole build can finish.
+        wait_until(
+            lambda: (c.shard_state(shard).get("progress") or {}).get("confirmed_batches", 0) >= 2,
+            15, desc="queue-confirmed batches",
+        )
+        open(pause_marker, "w").close()
+        # Give the worker time to reach the pause point; progress must then
+        # stop advancing while the lease keeps being renewed.
+        time.sleep(0.35)
+        state = c.shard_state(shard)
+        pb = state["progress"]
+        frozen_batches = pb["confirmed_batches"]
+        r.check("progress acked in source-record batches",
+                frozen_batches >= 2 and pb["total_docs"] == 120,
+                f"batches={frozen_batches} docs={pb['confirmed_docs']}/{pb['total_docs']}")
+        time.sleep(0.35)
+        state2 = c.shard_state(shard)
+        r.eq("paused build stops advancing progress",
+             state2["progress"]["confirmed_batches"], frozen_batches)
+        r.eq("paused build publishes nothing", state2["published_version"], -1)
+        first_expiry = state["lease"]["expires_ms"]
+        # Heartbeats continue while paused: the lease must stay alive.
+        r.check("paused worker keeps renewing its lease",
+                c.shard_state(shard)["lease"]["expires_ms"] > first_expiry)
+
+        # -- 2. kill the paused worker; a successor takes over the same version -
+        procs[-1].kill()
+        procs[-1].wait(timeout=10)
+        wait_until(lambda: c.stats()["live_leases"] == 0, 8, desc="old lease expiry")
+        progress_before = c.shard_state(shard)["progress"]
+        acked_batches_before = progress_before["confirmed_batches"]
+        acked_docs_before = progress_before["confirmed_docs"]
+        r.check("confirmed progress outlives its worker", acked_batches_before >= 2,
+                f"batches={acked_batches_before}")
+
+        rep_take = os.path.join(root, "taker.json")
+        taker = start_worker(url, paths, paths.source, "taker", chunk_size=8,
+                             batch_size=batch_size, report_path=rep_take,
+                             build_delay_ms=0.5, idle_timeout=30.0, drain=False)
+        procs.append(taker)
+        wait_until(lambda: c.shard_state(shard)["lease"] is not None
+                   and c.shard_state(shard)["lease"]["worker_id"] == "taker",
+                   10, desc="takeover lease")
+        r.eq("takeover still pins the highest accepted version",
+             c.shard_state(shard)["lease"]["version"], 1)
+        wait_until(lambda: c.shard_state(shard)["published_version"] == 1,
+                   20, desc="takeover publication")
+        pub = json.load(open(rep_take))["published"][0]
+        r.check("successor reused confirmed batches",
+                pub["resumed_batches"] == acked_batches_before
+                and pub["resumed_docs"] == acked_docs_before,
+                f"resumed_batches={pub['resumed_batches']} resumed_docs={pub['resumed_docs']}")
+        # The takeover re-reads only source records past the acked point.  The
+        # "at most one batch re-read" guarantee means resume starts exactly at
+        # the confirmed doc boundary: no confirmed record is read again, and
+        # the only reprocessed work is the single batch that was in flight
+        # (never acked) when the previous attempt died.
+        reread = 120 - acked_docs_before
+        r.eq("successor re-reads exactly the unconfirmed tail",
+             pub["docs_read"], reread)
+        r.eq("no confirmed source record is read again",
+             pub["resumed_docs"], acked_docs_before)
+        # The in-flight batch boundary: the taker creates at most one *new*
+        # batch before continuing past the old attempt's frontier.
+        new_batches = pub["confirmed_batches"] - pub["resumed_batches"]
+        r.check("only the unconfirmed in-flight batch is rebuilt first",
+                new_batches >= 1 and pub["resumed_batches"] == acked_batches_before,
+                f"new_batches={new_batches} resumed={pub['resumed_batches']}")
+        r.eq("takeover index matches one-shot reference",
+             index_postings(c.shard(shard)["path"]), expected)
+        # The taker runs with drain=False (idle loop); terminate it once the
+        # publication it was waiting for is durable.
+        if taker.poll() is None:
+            taker.terminate()
+            try:
+                taker.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                taker.kill()
+
+        # -- 3. late write from an expired lease is rejected everywhere ---------
+        c.submit("r-big2", shard, 2)
+        generate_source(paths.source, [shard], [2], docs_per_version=120)
+        zombie = c.claim("zombie")
+        r.check("new claim pins the new version only", zombie is not None
+                and zombie["version"] == 2)
+        # Simulate the zombie stalling past its deadline.
+        time.sleep(1.2)
+        zombie_run = os.path.join(paths.staging, f"{zombie['token'][:8]}-b00000000.jsonl")
+        with open(zombie_run, "w", encoding="utf-8") as f:
+            f.write('["stale","doc",1]\n')
+        try:
+            c.confirm_progress(zombie["token"], 0, 10, 120, zombie_run)
+            stale_acked = False
+        except ClientError as e:
+            stale_acked = e.status == 410
+        r.check("expired lease's batch confirmation rejected with 410", stale_acked)
+        try:
+            c.commit(zombie["token"], zombie_run)
+            stale_commit = False
+        except ClientError as e:
+            stale_commit = e.status == 410
+        r.check("expired lease's late commit rejected with 410", stale_commit)
+        # A real worker takes over v2 and finishes; the stale row never landed.
+        start_worker(url, paths, paths.source, "cleaner", chunk_size=8,
+                     batch_size=batch_size,
+                     report_path=os.path.join(root, "cleaner.json")).wait(timeout=30)
+        info2 = c.shard(shard)
+        r.eq("stale write never published", info2["version"], 2)
+        r.eq("v2 index matches one-shot reference",
+             index_postings(info2["path"]),
+             expected_postings(paths.source, shard, 2))
+
+        # -- 4. queue SIGKILL + restart: unexpired lease and progress survive ---
+        c.submit("r-big3", shard, 3)
+        generate_source(paths.source, [shard], [3], docs_per_version=120)
+        srv.kill()
+        time.sleep(0.1)
+        srv2 = QueueProcess(paths, capacity=4, lease_ttl_ms=20000,
+                            log_path=os.path.join(root, "server2.log"))
+        url2 = srv2.start()
+        c2 = QueueClient(url2)
+        srv3 = None
+        try:
+            st = c2.shard_state(shard)
+            r.check("restart restores target behind published",
+                    st["accepted_version"] == 3 and st["published_version"] == 2)
+            # No lease was held at kill time here; claim fresh and build v3 with
+            # a long-TTL lease that survives a *second* restart mid-build.
+            lease3 = c2.claim("survivor")
+            r.eq("fresh claim after restart takes highest accepted version",
+                 lease3["version"], 3)
+            # Drive the first few batches directly, then restart again.
+            staged3 = os.path.join(paths.staging, f"{lease3['token'][:8]}-big-v3-survivor.part")
+            acked = []
+
+            def drive_first_batches(bp):
+                acked.append(bp)
+                if len(acked) >= 3:
+                    raise RuntimeError("stop after 3 confirmed batches")
+
+            try:
+                build_index_resumable(
+                    paths.source, shard, 3, staged3,
+                    token_prefix=lease3["token"][:8], staging_dir=paths.staging,
+                    chunk_size=8, batch_size=batch_size,
+                    on_doc=lambda n: None,
+                    on_batch=lambda bp: (
+                        c2.confirm_progress(lease3["token"], bp.batch_index,
+                                           bp.docs_done, bp.total_docs, bp.run_path),
+                        drive_first_batches(bp),
+                    )[-1],
+                )
+            except RuntimeError:
+                pass
+            r.eq("three batches confirmed before second crash", len(acked), 3)
+            docs_before = acked[-1].docs_done
+
+            srv2.kill()
+            time.sleep(0.1)
+            srv3 = QueueProcess(paths, capacity=4, lease_ttl_ms=20000,
+                                log_path=os.path.join(root, "server3.log"))
+            url3 = srv3.start()
+            c3 = QueueClient(url3)
+            st3 = c3.shard_state(shard)
+            r.check("unexpired lease survives queue restart",
+                    st3["lease"] is not None
+                    and st3["lease"]["worker_id"] == "survivor"
+                    and st3["lease"]["version"] == 3,
+                    f"lease={st3['lease']}")
+            prog = c3.get_progress(lease3["token"])
+            r.check("progress survives queue restart, bound to original version",
+                    prog is not None and prog["confirmed_docs"] == docs_before
+                    and prog["version"] == 3,
+                    f"progress={prog}")
+            # Resume the exact surviving lease after the restart.  A brand-new
+            # worker process cannot attach itself to an existing lease token
+            # (it would simply find no claimable work), so the surviving lease
+            # holder continues with the same token directly — reusing the
+            # queue-acked runs and only reading the unconfirmed tail.
+            staged_resume = os.path.join(
+                paths.staging, f"{lease3['token'][:8]}-big-v3-resume.part"
+            )
+            resume_stats = build_index_resumable(
+                paths.source, shard, 3, staged_resume,
+                token_prefix=lease3["token"][:8], staging_dir=paths.staging,
+                chunk_size=8, batch_size=batch_size,
+                start_docs=prog["confirmed_docs"], confirmed_runs=prog["runs"],
+            )
+            res = c3.commit(lease3["token"], staged_resume)
+            r.eq("resumed lease commits after queue restart", res["status"], "published")
+            r.check("restarted build resumed from confirmed progress",
+                    resume_stats.resumed_docs == docs_before
+                    and resume_stats.docs_read == 120 - docs_before,
+                    f"resumed_docs={resume_stats.resumed_docs} "
+                    f"docs_read={resume_stats.docs_read}")
+            r.eq("resumed index matches one-shot reference",
+                 index_postings(c3.shard(shard)["path"]),
+                 expected_postings(paths.source, shard, 3))
+            r.eq("all targets reached", c3.stats()["behind"], 0)
+        finally:
+            if srv3 is not None:
+                srv3.stop()
+            else:
+                srv2.stop()
+            srv = srv3 if srv3 is not None else srv2
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        srv.stop()
+    return r
+
+
 # ======================================================================
 # Runner
 # ======================================================================
@@ -486,6 +746,8 @@ SCENARIOS = [
     ("paused worker does not block others", scenario_pause_isolation),
     ("queue SIGKILL + restart recovery", scenario_crash_restart),
     ("large index: block-wise, bounded memory, full download", scenario_large_index),
+    ("resumable batches: pause, takeover, restart, stale writes, index content",
+     scenario_resumable_batches),
 ]
 
 

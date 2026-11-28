@@ -39,6 +39,7 @@ def _cmd_worker(args) -> int:
         staging_root=args.staging,
         **({"worker_id": args.worker_id} if args.worker_id else {}),
         chunk_size=args.chunk_size,
+        batch_size=args.batch_size,
         job_limit=args.jobs,
         idle_timeout_s=args.idle_timeout,
         pause_dir=args.pause_dir,
@@ -128,6 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--staging", required=True)
     w.add_argument("--worker-id", default=None)
     w.add_argument("--chunk-size", type=int, default=4096)
+    w.add_argument("--batch-size", type=int, default=1000,
+                   help="source records per queue-confirmed progress batch")
     w.add_argument("--jobs", type=int, default=None)
     w.add_argument("--idle-timeout", type=float, default=30.0)
     w.add_argument("--pause-dir", default=None)

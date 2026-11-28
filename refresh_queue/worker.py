@@ -22,7 +22,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from .client import ClientError, QueueClient
-from .index_builder import BuildStats, build_index
+from .index_builder import BatchProgress, BuildStats, build_index_resumable
 
 
 @dataclass
@@ -32,6 +32,7 @@ class WorkerConfig:
     staging_root: str
     worker_id: str = field(default_factory=lambda: f"w-{os.getpid()}-{uuid.uuid4().hex[:6]}")
     chunk_size: int = 4096
+    batch_size: int = 1000
     job_limit: int | None = None
     idle_timeout_s: float = 30.0
     pause_dir: str | None = None
@@ -169,19 +170,58 @@ class Worker:
         lost = False
         try:
             with _Heartbeat(self.client, token, self._leased_ttl_ms()) as hb:
-                def on_progress(_n: int) -> None:
+                # Resume point: whatever the queue has durably confirmed for
+                # this lease's pinned (shard, version).  On a same-version
+                # takeover or a queue restart the confirmed batches are reused
+                # verbatim, so at most the single unconfirmed in-flight batch is
+                # re-read.  A newer pinned version has no matching row -> start
+                # at zero and read only the new version's source.
+                progress = self.client.get_progress(token)
+                start_docs = int(progress["confirmed_docs"]) if progress else 0
+                confirmed_runs = list(progress["runs"]) if progress else []
+
+                def on_doc(_n: int) -> None:
                     if self.cfg.build_delay_ms:
                         time.sleep(self.cfg.build_delay_ms / 1000.0)
                     if not self._wait_if_paused(shard_id, hb):
                         raise _LeaseLostDuringBuild()
 
-                stats: BuildStats = build_index(
+                def on_batch(bp: BatchProgress) -> None:
+                    if hb.lost.is_set():
+                        raise _LeaseLostDuringBuild()
+                    # A pause marker arriving between batches holds the build
+                    # here (heartbeats continue) without discarding the already
+                    # queue-confirmed progress.
+                    if not self._wait_if_paused(shard_id, hb):
+                        raise _LeaseLostDuringBuild()
+                    # The queue is the sole authority on confirmed progress.
+                    # An expired/taken-over lease gets 410 here: its batch can
+                    # neither advance progress nor ever be published.
+                    acked = self.client.confirm_progress(
+                        token,
+                        bp.batch_index,
+                        bp.docs_done,
+                        bp.total_docs,
+                        bp.run_path,
+                    )
+                    # Re-sync with the queue's view so an idempotent retry never
+                    # desynchronises the local builder from the durable state.
+                    if acked["confirmed_docs"] < bp.docs_done:
+                        raise _LeaseLostDuringBuild()
+
+                stats: BuildStats = build_index_resumable(
                     self.cfg.source_root,
                     shard_id,
                     version,
                     staged,
+                    token_prefix=token[:8],
+                    staging_dir=self.cfg.staging_root,
                     chunk_size=self.cfg.chunk_size,
-                    on_progress=on_progress,
+                    batch_size=self.cfg.batch_size,
+                    start_docs=start_docs,
+                    confirmed_runs=confirmed_runs,
+                    on_doc=on_doc,
+                    on_batch=on_batch,
                 )
                 lost = hb.lost.is_set()
                 if not lost:
@@ -196,6 +236,11 @@ class Worker:
                             "postings": stats.postings,
                             "blocks": stats.blocks,
                             "max_buffer_postings": stats.max_buffer_postings,
+                            "total_docs": stats.source_docs,
+                            "docs_read": stats.docs_read,
+                            "resumed_docs": stats.resumed_docs,
+                            "resumed_batches": stats.resumed_batches,
+                            "confirmed_batches": stats.confirmed_batches,
                             "completed_ms": int(time.time() * 1000),
                         }
                     )
@@ -218,6 +263,10 @@ class Worker:
         finally:
             if lost:
                 self.stats.released_lost += 1
+                # Only the uncommitted final artifact is ours to remove.
+                # Confirmed batch runs belong to the queue's build_progress and
+                # must survive so the next same-version attempt can resume them;
+                # the queue reaps them when the lease is reclaimed or committed.
                 try:
                     if os.path.exists(staged):
                         os.unlink(staged)

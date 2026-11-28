@@ -129,7 +129,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send_json(200, {"released": True})
                 if action == "commit":
                     return self._post_commit(token)
+                if action == "progress":
+                    return self._send_json(200, {"progress": self.queue.get_progress(token)})
                 return self._send_json(404, {"error": {"code": "not_found", "message": "unknown action"}})
+            if (
+                len(parts) == 5
+                and parts[:2] == ["v1", "leases"]
+                and parts[3] == "progress"
+                and method == "POST"
+            ):
+                return self._post_progress(parts[2])
             if len(parts) == 3 and parts[:2] == ["v1", "shards"] and method == "GET":
                 return self._send_json(200, self.queue.get_published(parts[2]))
             if len(parts) == 4 and parts[:2] == ["v1", "shards"] and parts[3] == "state" and method == "GET":
@@ -175,6 +184,24 @@ class Handler(BaseHTTPRequestHandler):
             raise InvalidArtifact("staged_path is required")
         result = self.queue.commit(token, staged)
         self._send_json(200, result)
+
+    def _post_progress(self, token: str) -> None:
+        body = self._read_body()
+        try:
+            batch_index = int(body["batch_index"])
+            docs_done = int(body["docs_done"])
+            total_docs = int(body["total_docs"])
+            run_path = str(body["run_path"])
+        except (KeyError, TypeError, ValueError):
+            from .errors import Conflict
+
+            raise Conflict(
+                "batch_index, docs_done, total_docs (integers) and run_path are required"
+            )
+        progress = self.queue.confirm_progress(
+            token, batch_index, docs_done, total_docs, run_path
+        )
+        self._send_json(200, {"progress": progress})
 
     def _get_index(self, shard_id: str) -> None:
         info = self.queue.get_published(shard_id)
