@@ -119,6 +119,23 @@ class Worker:
             time.sleep(0.02)
         return not heartbeat.lost.is_set()
 
+    def _commit_with_retry(self, token: str, staged: str, deadline_s: float = 5.0) -> dict:
+        """Commit, retrying only the idempotent ``service_busy`` (503) case.
+
+        A 503 means another committer under the same token is still finishing
+        (or a stuck handoff is being recovered); retrying replays the settled
+        result, so it never double-publishes.
+        """
+        end = time.monotonic() + deadline_s
+        while True:
+            try:
+                return self.client.commit(token, staged)
+            except ClientError as e:
+                if e.status != 503 or time.monotonic() >= end:
+                    raise
+                retry_ms = e.payload.get("retry_after_ms", 100)
+                time.sleep(min(retry_ms / 1000.0, 0.5))
+
     def _flush_report(self) -> None:
         """Atomically persist the current report so a killed worker still leaves
         evidence of what it published."""
@@ -185,7 +202,7 @@ class Worker:
                 )
                 lost = hb.lost.is_set()
                 if not lost:
-                    result = self.client.commit(token, staged)
+                    result = self._commit_with_retry(token, staged)
                     self.stats.published.append(
                         {
                             "worker": self.cfg.worker_id,

@@ -476,6 +476,380 @@ def scenario_large_index(root: str) -> Report:
     return r
 
 
+def scenario_same_lease_concurrent(root: str) -> Report:
+    """Two different artifacts under one lease: exactly one may publish.
+
+    A lease token belongs to a single attempt.  If two commits race with
+    different artifacts (e.g. a retry that rebuilt rather than replayed), the
+    queue must publish exactly one, reject the other, leave the winner
+    downloadable, and keep version/size/sha256 consistent with the bytes on
+    disk.  The loser must never delete or replace the winner's artifact.
+    """
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    generate_source(paths.source, ["a"], [1, 2], docs_per_version=60)
+    srv = QueueProcess(paths, capacity=4, lease_ttl_ms=20000)
+    url = srv.start()
+    c = QueueClient(url)
+    try:
+        c.submit("r-a", "a", 1)
+        lease = c.claim("racer")
+        tok = lease["token"]
+        staged_one = os.path.join(paths.staging, f"{tok[:8]}-a-v1-one.part")
+        staged_two = os.path.join(paths.staging, f"{tok[:8]}-a-v1-two.part")
+        # Two byte-different artifacts for the *same* pinned version: a
+        # different chunk size changes the block layout but not the postings.
+        build_index(paths.source, "a", 1, staged_one, chunk_size=8)
+        build_index(paths.source, "a", 1, staged_two, chunk_size=16)
+        r.check("the two artifacts differ on disk", open(staged_one, "rb").read()
+                != open(staged_two, "rb").read())
+
+        outcomes: dict[str, object] = {}
+
+        def go(name: str, path: str) -> None:
+            try:
+                outcomes[name] = c.commit(tok, path)
+            except ClientError as e:
+                outcomes[name] = (e.status, e.code)
+
+        threads = [
+            threading.Thread(target=go, args=("one", staged_one)),
+            threading.Thread(target=go, args=("two", staged_two)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        published = [k for k, v in outcomes.items() if isinstance(v, dict) and v.get("status") == "published"]
+        r.eq("exactly one artifact published", len(published), 1)
+        loser = "two" if published == ["one"] else "one"
+        r.check("loser rejected (409 conflict)", outcomes[loser] == (409, "conflict"),
+                f"loser={outcomes[loser]!r}")
+
+        info = c.shard("a")
+        r.eq("published version is the pinned lease version", info["version"], 1)
+        r.check("winner artifact still downloadable", os.path.isfile(info["path"]),
+                info["path"])
+        r.eq("published size matches bytes on disk", info["size"],
+             os.path.getsize(info["path"]))
+        r.eq("published sha256 matches bytes on disk", info["sha256"],
+             hashlib.sha256(open(info["path"], "rb").read()).hexdigest())
+        # The winning index must be the *v1* artifact, not the v2 loser.
+        r.eq("downloadable index is the v1 winner", index_postings(info["path"]),
+             expected_postings(paths.source, "a", 1))
+        data, headers = get_bytes(url, "/v1/shards/a/index")
+        r.eq("served bytes equal recorded size", len(data), info["size"])
+        r.eq("served bytes equal recorded sha256",
+             hashlib.sha256(data).hexdigest(), info["sha256"])
+    finally:
+        srv.stop()
+    return r
+
+
+def scenario_lost_response_replay(root: str) -> Report:
+    """A commit whose response was lost replays the original result.
+
+    Even across a queue SIGKILL+restart, re-submitting the *same* commit (same
+    lease token and same artifact) returns exactly the original outcome, and a
+    different artifact under that token cannot claim the success.
+    """
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    generate_source(paths.source, ["a", "b"], [1], docs_per_version=50)
+    srv = QueueProcess(paths, capacity=4, lease_ttl_ms=20000)
+    url = srv.start()
+    c = QueueClient(url)
+    try:
+        c.submit("r-a", "a", 1)
+        lease = c.claim("lost")
+        tok = lease["token"]
+        staged = os.path.join(paths.staging, f"{tok[:8]}-a-v1-lost.part")
+        build_index(paths.source, "a", 1, staged, chunk_size=8)
+        first = c.commit(tok, staged)  # client "loses" this response
+        r.eq("commit published", first["status"], "published")
+
+        # Retry the same commit in the same process: identical result.
+        replay = c.commit(tok, staged)
+        r.eq("same-process replay returns the same result", replay, first)
+
+        # Retry after a queue SIGKILL + restart: still the same result.
+        srv.kill()
+        time.sleep(0.1)
+        srv2 = QueueProcess(paths, capacity=4, lease_ttl_ms=20000,
+                            log_path=os.path.join(root, "server2.log"))
+        url2 = srv2.start()
+        c2 = QueueClient(url2)
+        try:
+            replay2 = c2.commit(tok, staged)
+            r.eq("replay after restart returns the same result", replay2, first)
+            info = c2.shard("a")
+            r.eq("published size still matches disk", info["size"],
+                 os.path.getsize(info["path"]))
+            r.eq("published sha256 still matches disk", info["sha256"],
+                 hashlib.sha256(open(info["path"], "rb").read()).hexdigest())
+            r.eq("download still complete", index_postings(info["path"]),
+                 expected_postings(paths.source, "a", 1))
+
+            # A different artifact under the committed token cannot hijack it.
+            impostor = os.path.join(paths.staging, f"{tok[:8]}-a-v1-impostor.part")
+            build_index(paths.source, "b", 1, impostor, chunk_size=8)
+            try:
+                c2.commit(tok, impostor)
+                hijacked = True
+            except ClientError as e:
+                hijacked = e.status != 409
+            r.check("impostor artifact rejected with 409", not hijacked, "expected 409")
+            r.eq("shard a still points at the original artifact",
+                 c2.shard("a")["version"], 1)
+        finally:
+            srv2.stop()
+        srv = srv2
+    finally:
+        srv.stop()
+    return r
+
+
+def scenario_kill_during_handoff(root: str) -> Report:
+    """SIGKILL the queue mid-handoff: valid lease can retry; expired cannot.
+
+    While a publication is in flight (ledger row ``publishing``) a killed queue
+    must not leave a half-published state:
+      * if the lease is still valid at restart, the original artifact can be
+        re-submitted and publishes (and is downloadable, size/sha consistent);
+      * if the lease expired before restart, the attempt is rolled back, the
+        late commit is rejected (410), and another process may take over.
+    """
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    generate_source(paths.source, ["a", "b"], [1], docs_per_version=40)
+    srv = QueueProcess(paths, capacity=4, lease_ttl_ms=20000)
+    url = srv.start()
+    c = QueueClient(url)
+    try:
+        # --- valid lease: crash after registering, before settling --------
+        c.submit("r-a", "a", 1)
+        lease = c.claim("valid")
+        tok = lease["token"]
+        staged = os.path.join(paths.staging, f"{tok[:8]}-a-v1-valid.part")
+        build_index(paths.source, "a", 1, staged, chunk_size=8)
+        final = os.path.join(paths.published, f"a-v1-{tok[:12]}.idx")
+        _insert_publishing_row(paths.db, tok, "a", 1, "valid", staged, final)
+        srv.kill()
+        time.sleep(0.1)
+
+        srv2 = QueueProcess(paths, capacity=4, lease_ttl_ms=20000,
+                            log_path=os.path.join(root, "server2.log"))
+        url2 = srv2.start()
+        c2 = QueueClient(url2)
+        try:
+            # Startup recovery reconciles the in-flight handoff.  The shard is
+            # either already published (recovered) or still owned by the valid
+            # lease; either way re-submitting the original artifact succeeds.
+            res = c2.commit(tok, staged)
+            r.eq("valid-lease retry publishes", res["status"], "published")
+            info = c2.shard("a")
+            r.eq("published version after recovery", info["version"], 1)
+            r.eq("published size matches disk", info["size"],
+                 os.path.getsize(info["path"]))
+            r.eq("published sha256 matches disk", info["sha256"],
+                 hashlib.sha256(open(info["path"], "rb").read()).hexdigest())
+            r.eq("recovered index complete", index_postings(info["path"]),
+                 expected_postings(paths.source, "a", 1))
+
+            # A different artifact under the valid lease's token cannot hijack
+            # the recovered publication.
+            impostor = os.path.join(paths.staging, f"{tok[:8]}-a-v1-imp.part")
+            build_index(paths.source, "a", 1, impostor, chunk_size=8)
+            try:
+                c2.commit(tok, impostor)
+                hijacked = True
+            except ClientError as e:
+                hijacked = e.status != 409
+            r.check("different artifact under recovered token rejected (409)",
+                    not hijacked)
+
+            # --- expired lease: crash leaves a stale publishing row --------
+            c2.submit("r-b", "b", 1)
+            lease_b = c2.claim("expiring")
+            tokb = lease_b["token"]
+            staged_b = os.path.join(paths.staging, f"{tokb[:8]}-b-v1-exp.part")
+            build_index(paths.source, "b", 1, staged_b, chunk_size=8)
+            final_b = os.path.join(paths.published, f"b-v1-{tokb[:12]}.idx")
+            _insert_publishing_row(paths.db, tokb, "b", 1, "expiring", staged_b, final_b)
+            _expire_lease(paths.db, tokb)
+            srv2.kill()
+            time.sleep(0.1)
+
+            srv3 = QueueProcess(paths, capacity=4, lease_ttl_ms=20000,
+                                log_path=os.path.join(root, "server3.log"))
+            url3 = srv3.start()
+            c3 = QueueClient(url3)
+            try:
+                try:
+                    c3.shard("b")
+                    published = True
+                except ClientError as e:
+                    published = e.status != 404
+                r.check("expired-lease handoff did not publish", not published,
+                        "expected shard b unpublished")
+                try:
+                    c3.commit(tokb, staged_b)
+                    rejected = False
+                except ClientError as e:
+                    rejected = e.status == 410
+                r.check("expired-lease late commit rejected (410)", rejected)
+                takeover = c3.claim("taker")
+                r.check("shard handed to another process after expiry",
+                        takeover is not None and takeover["shard_id"] == "b",
+                        f"got={takeover}")
+                c3.release(takeover["token"])
+                start_worker(url3, paths, paths.source, "taker2", chunk_size=32).wait(timeout=30)
+                r.eq("takeover published b", c3.shard("b")["version"], 1)
+                r.eq("b index complete after takeover", index_postings(c3.shard("b")["path"]),
+                     expected_postings(paths.source, "b", 1))
+            finally:
+                srv3.stop()
+        finally:
+            srv2.stop()
+        srv = srv2
+    finally:
+        srv.stop()
+    return r
+
+
+def scenario_valid_lease_catches_up(root: str) -> Report:
+    """An old lease that commits successfully must still catch up to a higher target."""
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    generate_source(paths.source, ["a"], [1, 2, 3], docs_per_version=40)
+    srv = QueueProcess(paths, capacity=4, lease_ttl_ms=20000)
+    url = srv.start()
+    c = QueueClient(url)
+    try:
+        c.submit("r-a1", "a", 1)
+        lease = c.claim("old")
+        r.eq("lease pinned at v1", lease["version"], 1)
+        # Higher target arrives while the old lease is still building.
+        c.submit("r-a2", "a", 3)
+        staged = os.path.join(paths.staging, f"{lease['token'][:8]}-a-v1-old.part")
+        build_index(paths.source, "a", 1, staged, chunk_size=8)
+        res = c.commit(lease["token"], staged)
+        r.eq("old lease still publishes v1 and reports behind", res["status"], "behind")
+        r.eq("published v1", c.shard("a")["version"], 1)
+        r.eq("still behind target", c.shard_state("a")["accepted_version"], 3)
+        r.check("shard remains claimable to catch up",
+                c.shard_state("a")["behind"] is True)
+        # A follow-up lease reaches v3.
+        start_worker(url, paths, paths.source, "catchup", chunk_size=16).wait(timeout=30)
+        info = c.shard("a")
+        r.eq("caught up to v3", info["version"], 3)
+        r.eq("final index complete", index_postings(info["path"]),
+             expected_postings(paths.source, "a", 3))
+    finally:
+        srv.stop()
+    return r
+
+
+def scenario_slow_handoff_isolated(root: str) -> Report:
+    """A stuck large-artifact handoff must not block other shards.
+
+    The publish step (fsync + rename) is deliberately slowed via
+    ``RQ_PUBLISH_DELAY_MS`` and runs outside any DB lock, so other shards can
+    still be claimed, renewed and committed while it is in progress.
+    """
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    generate_source(paths.source, ["big", "small"], [1], docs_per_version=1200)
+    env = os.environ.get("RQ_PUBLISH_DELAY_MS")
+    os.environ["RQ_PUBLISH_DELAY_MS"] = "1500"
+    srv = QueueProcess(paths, capacity=4, lease_ttl_ms=8000)
+    url = srv.start()
+    c = QueueClient(url)
+    try:
+        c.submit("r-big", "big", 1)
+        c.submit("r-small", "small", 1)
+        lease_big = c.claim("slow")
+        tok = lease_big["token"]
+        staged_big = os.path.join(paths.staging, f"{tok[:8]}-big-v1-slow.part")
+        build_index(paths.source, "big", 1, staged_big, chunk_size=16)
+
+        res: dict[str, object] = {}
+
+        def slow_commit() -> None:
+            try:
+                res["big"] = c.commit(tok, staged_big)
+            except Exception as e:  # pragma: no cover
+                res["big"] = repr(e)
+
+        t = threading.Thread(target=slow_commit)
+        t.start()
+        time.sleep(0.15)  # let the slow handoff begin
+
+        # While the big handoff is stuck, another process claims & commits small.
+        lease_small = c.claim("other")
+        r.check("another shard claimable during stuck handoff",
+                lease_small is not None and lease_small["shard_id"] == "small",
+                f"got={lease_small}")
+        r.check("stuck lease can still be renewed", bool(c.renew(tok)["token"]))
+        staged_small = os.path.join(paths.staging,
+                                    f"{lease_small['token'][:8]}-small-v1-o.part")
+        build_index(paths.source, "small", 1, staged_small, chunk_size=16)
+        other = c.commit(lease_small["token"], staged_small)
+        r.eq("other shard commits during stuck handoff", other["status"], "published")
+        t.join(timeout=20)
+        r.eq("stuck handoff eventually publishes", res.get("big", {}).get("status"),
+             "published")
+        r.eq("both shards at target", c.stats()["behind"], 0)
+    finally:
+        if env is None:
+            os.environ.pop("RQ_PUBLISH_DELAY_MS", None)
+        else:
+            os.environ["RQ_PUBLISH_DELAY_MS"] = env
+        srv.stop()
+    return r
+
+
+def _insert_publishing_row(db_path: str, token: str, shard_id: str, version: int,
+                           worker_id: str, staged_path: str, final_path: str) -> None:
+    """Simulate a crash after registering a commit, before settling it."""
+    import sqlite3
+
+    from refresh_queue.store import now_ms
+
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO commit_attempts(token, shard_id, version, worker_id,"
+                " staged_path, final_path, status, created_ms, updated_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (token, shard_id, version, worker_id, staged_path, final_path,
+                 "publishing", now_ms(), now_ms()),
+            )
+    finally:
+        conn.close()
+
+
+def _expire_lease(db_path: str, token: str) -> None:
+    import sqlite3
+
+    from refresh_queue.store import now_ms
+
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        with conn:
+            conn.execute("UPDATE leases SET expires_ms = ? WHERE token = ?",
+                         (now_ms() - 1, token))
+    finally:
+        conn.close()
+
+
 # ======================================================================
 # Runner
 # ======================================================================
@@ -486,6 +860,11 @@ SCENARIOS = [
     ("paused worker does not block others", scenario_pause_isolation),
     ("queue SIGKILL + restart recovery", scenario_crash_restart),
     ("large index: block-wise, bounded memory, full download", scenario_large_index),
+    ("same lease, concurrent different artifacts: one winner", scenario_same_lease_concurrent),
+    ("lost commit response: replay original result across restart", scenario_lost_response_replay),
+    ("SIGKILL during handoff: valid vs expired lease", scenario_kill_during_handoff),
+    ("old valid lease commits then catches up", scenario_valid_lease_catches_up),
+    ("stuck large handoff does not block other shards", scenario_slow_handoff_isolated),
 ]
 
 

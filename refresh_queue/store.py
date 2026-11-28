@@ -59,6 +59,23 @@ CREATE TABLE IF NOT EXISTS leases (
     created_ms          INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS commit_attempts (
+    token               TEXT PRIMARY KEY,
+    shard_id            TEXT NOT NULL,
+    version             INTEGER NOT NULL,
+    worker_id           TEXT NOT NULL,
+    staged_path         TEXT NOT NULL,
+    final_path          TEXT NOT NULL,
+    artifact_size       INTEGER,
+    artifact_sha256     TEXT,
+    status              TEXT NOT NULL,
+    result_json         TEXT,
+    error_code          TEXT,
+    error_message       TEXT,
+    created_ms          INTEGER NOT NULL,
+    updated_ms          INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key                 TEXT PRIMARY KEY,
     value               TEXT NOT NULL
@@ -170,28 +187,22 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def atomic_publish(
-    src_tmp: str, dest_dir: str, shard_id: str, version: int, tag: str
-) -> tuple[str, int, str]:
-    """Move a finished temp file into the published store atomically.
+def publish_file(src: str, dest: str) -> None:
+    """Atomically move a fully written artifact into its final published name.
 
-    The destination name is unique per lease attempt (``tag``) so that a late
-    commit that lost its lease can never overwrite or delete a file published
-    by the worker that took the shard over.
+    The rename is atomic, so a reader can only ever observe the complete file.
+    The containing directory is fsynced so the rename survives a crash.
     """
-    os.makedirs(dest_dir, exist_ok=True)
-    final = os.path.join(dest_dir, f"{shard_id}-v{version}-{tag}.idx")
-    os.replace(src_tmp, final)
-    # fsync directory so the rename is durable across crashes.
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    os.replace(src, dest)
     try:
-        dfd = os.open(dest_dir, os.O_RDONLY)
+        dfd = os.open(os.path.dirname(dest), os.O_RDONLY)
         try:
             os.fsync(dfd)
         finally:
             os.close(dfd)
     except OSError:
         pass
-    return final, os.path.getsize(final), file_sha256(final)
 
 
 def fsync_file(path: str) -> None:

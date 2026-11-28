@@ -255,6 +255,223 @@ class PublicationTests(QueueTestBase):
         self.assertGreater(stats.runs, 1)
 
 
+class CommitIdempotencyTests(QueueTestBase):
+    def _staged(self, lease, name, version=None, chunk=16) -> str:
+        version = lease.version if version is None else version
+        path = os.path.join(
+            self.tmp, "staging", f"{lease.token[:8]}-{lease.shard_id}-{name}.part"
+        )
+        build_index(self.source, lease.shard_id, version, path, chunk_size=chunk)
+        return path
+
+    def test_replay_same_artifact_returns_original_result(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        staged = self._staged(lease, "one")
+        first = self.q.commit(lease.token, staged)
+        replay = self.q.commit(lease.token, staged)  # staged file now gone
+        self.assertEqual(replay, first)
+        self.assertEqual(replay["status"], "published")
+        info = self.q.get_published("a")
+        self.assertEqual(info["size"], os.path.getsize(info["path"]))
+        from refresh_queue.store import file_sha256
+        self.assertEqual(info["sha256"], file_sha256(info["path"]))
+
+    def test_replay_after_artifact_renamed_is_not_missing(self):
+        """A retry that finds its staged file already renamed must replay,
+        not fail as ``invalid_artifact``/missing."""
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        staged = self._staged(lease, "one")
+        first = self.q.commit(lease.token, staged)
+        self.assertFalse(os.path.exists(staged))  # renamed into place
+        replay = self.q.commit(lease.token, staged)
+        self.assertEqual(replay, first)
+        self.assertEqual(replay["status"], "published")
+
+    def test_different_artifact_under_same_token_rejected(self):
+        from refresh_queue.errors import Conflict
+
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        winner = self._staged(lease, "winner", chunk=8)
+        loser = self._staged(lease, "loser", chunk=16)
+        self.q.commit(lease.token, winner)
+        with self.assertRaises(Conflict):
+            self.q.commit(lease.token, loser)
+        self.assertEqual(self.q.get_published("a")["version"], 1)
+        # The winner's file is still downloadable and untouched.
+        info = self.q.get_published("a")
+        self.assertTrue(os.path.isfile(info["path"]))
+        self.assertEqual(
+            index_postings(info["path"]),
+            expected_postings(self.source, "a", 1),
+        )
+
+    def test_same_name_but_changed_bytes_rejected(self):
+        from refresh_queue.errors import Conflict
+
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        staged = self._staged(lease, "x", chunk=8)
+        with open(staged, "rb") as f:
+            original_bytes = f.read()
+        self.q.commit(lease.token, staged)
+        # Recreate a same-named file with different bytes (e.g. a rebuild).
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        with open(staged, "rb") as f:
+            self.assertNotEqual(f.read(), original_bytes)
+        with self.assertRaises(Conflict):
+            self.q.commit(lease.token, staged)
+
+    def test_replay_survives_restart(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        staged = self._staged(lease, "one")
+        first = self.q.commit(lease.token, staged)
+        self.q.store.close()
+        q2 = self.make_queue(ttl=20000)
+        self.assertEqual(q2.commit(lease.token, staged), first)
+        q2.store.close()
+
+    def test_concurrent_commit_under_one_token_has_one_winner(self):
+        from refresh_queue.errors import Conflict
+
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        paths = [
+            self._staged(lease, "one", chunk=8),
+            self._staged(lease, "two", chunk=16),
+        ]
+        results: dict[str, object] = {}
+        lock = threading.Lock()
+
+        def go(name: str, path: str) -> None:
+            try:
+                out = self.q.commit(lease.token, path)
+            except Exception as e:  # noqa: BLE001
+                out = e
+            with lock:
+                results[name] = out
+
+        ts = [threading.Thread(target=go, args=(n, p)) for n, p in zip(("one", "two"), paths)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        wins = [v for v in results.values() if isinstance(v, dict)]
+        losses = [v for v in results.values() if isinstance(v, Conflict)]
+        self.assertEqual(len(wins), 1)
+        self.assertEqual(len(losses), 1)
+        info = self.q.get_published("a")
+        self.assertTrue(os.path.isfile(info["path"]))
+        from refresh_queue.store import file_sha256
+        self.assertEqual(info["sha256"], file_sha256(info["path"]))
+
+    def test_crash_before_rename_recovers_on_retry(self):
+        from refresh_queue.store import file_sha256, now_ms
+
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        staged = self._staged(lease, "w")
+        final = os.path.join(self.q.published_dir, f"a-v1-{lease.token[:12]}.idx")
+        with self.q.store.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO commit_attempts(token, shard_id, version, worker_id,"
+                " staged_path, final_path, status, created_ms, updated_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (lease.token, "a", 1, "w1", staged, final, "publishing",
+                 now_ms(), now_ms()),
+            )
+        res = self.q.commit(lease.token, staged)
+        self.assertEqual(res["status"], "published")
+        info = self.q.get_published("a")
+        self.assertEqual(info["size"], os.path.getsize(info["path"]))
+        self.assertEqual(info["sha256"], file_sha256(info["path"]))
+
+    def test_crash_after_rename_recovers_on_restart(self):
+        from refresh_queue.store import file_sha256, now_ms
+
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        staged = self._staged(lease, "w")
+        final = os.path.join(self.q.published_dir, f"a-v1-{lease.token[:12]}.idx")
+        with self.q.store.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO commit_attempts(token, shard_id, version, worker_id,"
+                " staged_path, final_path, status, created_ms, updated_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (lease.token, "a", 1, "w1", staged, final, "publishing",
+                 now_ms(), now_ms()),
+            )
+        os.replace(staged, final)  # rename happened, settle did not
+        self.q.store.close()
+        q2 = self.make_queue(ttl=20000)
+        info = q2.get_published("a")
+        self.assertEqual(info["version"], 1)
+        self.assertEqual(info["sha256"], file_sha256(info["path"]))
+        self.assertEqual(q2.get_published("a")["size"], os.path.getsize(final))
+        q2.store.close()
+
+    def test_expired_pending_attempt_rolls_back_and_allows_takeover(self):
+        from refresh_queue.store import now_ms
+
+        q = self.make_queue(ttl=250)
+        q.submit("r1", "a", 1)
+        lease = q.claim("w1")
+        staged = os.path.join(
+            self.tmp, "staging", f"{lease.token[:8]}-a-v1-w.part"
+        )
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        final = os.path.join(self.tmp, "published", f"a-v1-{lease.token[:12]}.idx")
+        with q.store.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO commit_attempts(token, shard_id, version, worker_id,"
+                " staged_path, final_path, status, created_ms, updated_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (lease.token, "a", 1, "w1", staged, final, "publishing",
+                 now_ms(), now_ms()),
+                )
+            conn.execute("UPDATE leases SET expires_ms = ?", (now_ms() - 1,))
+        q.store.close()
+        q2 = self.make_queue(ttl=20000)
+        with self.assertRaises(NotFound):
+            q2.get_published("a")  # nothing was published
+        takeover = q2.claim("w2")
+        self.assertIsNotNone(takeover)
+        self.assertEqual(takeover.shard_id, "a")
+        with self.assertRaises(LeaseLost):
+            q2.commit(lease.token, staged)  # late commit rejected
+        q2.store.close()
+
+
+    def test_lease_expiring_during_hash_does_not_publish_after_takeover(self):
+        """A slow publisher must not publish once its lease has run out."""
+        q = self.make_queue(ttl=300)
+        q.submit("r1", "a", 1)
+        lease = q.claim("w1")
+        staged = os.path.join(
+            self.tmp, "staging", f"{lease.token[:8]}-a-v1-w.part"
+        )
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+
+        original = q._artifact_identity
+
+        def slow_identity(path: str):
+            time.sleep(0.4)  # let the lease expire while "hashing"
+            return original(path)
+
+        q._artifact_identity = slow_identity  # type: ignore[assignment]
+        with self.assertRaises(LeaseLost):
+            q.commit(lease.token, staged)
+        with self.assertRaises(NotFound):
+            q.get_published("a")  # nothing published after the expiry
+        takeover = q.claim("w2")  # shard is free for another process
+        self.assertIsNotNone(takeover)
+        self.assertEqual(takeover.shard_id, "a")
+        q.store.close()
+
+
 class PersistenceTests(QueueTestBase):
     def test_restart_recovers_targets_publications_and_leases(self):
         q = self.make_queue(ttl=5000)
