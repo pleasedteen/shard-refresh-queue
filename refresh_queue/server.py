@@ -18,7 +18,7 @@ import sys
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .core import RefreshQueue
 from .errors import InvalidArtifact, QueueError
@@ -100,7 +100,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         try:
-            path = urlparse(self.path).path.rstrip("/") or "/"
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = parse_qs(parsed.query)
             parts = [p for p in path.split("/") if p]
             if method == "GET" and parts == ["health"]:
                 return self._send_json(
@@ -130,10 +132,14 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "commit":
                     return self._post_commit(token)
                 return self._send_json(404, {"error": {"code": "not_found", "message": "unknown action"}})
+            if len(parts) == 4 and parts[:2] == ["v1", "attempts"] and parts[3] == "events" and method == "POST":
+                return self._post_attempt_events(parts[2])
             if len(parts) == 3 and parts[:2] == ["v1", "shards"] and method == "GET":
                 return self._send_json(200, self.queue.get_published(parts[2]))
             if len(parts) == 4 and parts[:2] == ["v1", "shards"] and parts[3] == "state" and method == "GET":
                 return self._send_json(200, self.queue.get_shard_state(parts[2]))
+            if len(parts) == 4 and parts[:2] == ["v1", "shards"] and parts[3] == "timeline" and method == "GET":
+                return self._get_timeline(parts[2], query)
             if len(parts) == 4 and parts[:2] == ["v1", "shards"] and parts[3] == "index" and method == "GET":
                 return self._get_index(parts[2])
             self._send_json(404, {"error": {"code": "not_found", "message": "no such route"}})
@@ -174,6 +180,35 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(staged, str) or not staged:
             raise InvalidArtifact("staged_path is required")
         result = self.queue.commit(token, staged)
+        self._send_json(200, result)
+
+    def _post_attempt_events(self, attempt_id: str) -> None:
+        body = self._read_body()
+        events = body.get("events")
+        if not isinstance(events, list):
+            from .errors import Conflict
+
+            raise Conflict("request body must contain an 'events' array")
+        result = self.queue.record_worker_events(attempt_id, events)
+        self._send_json(200, result)
+
+    def _get_timeline(self, shard_id: str, query: dict) -> None:
+        def _int(name: str, default: int) -> int:
+            raw = query.get(name, [str(default)])[0]
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                from .errors import Conflict
+
+                raise Conflict(f"query parameter {name} must be an integer")
+
+        after = _int("after", 0)
+        limit = _int("limit", 200)
+        attempt_vals = query.get("attempt") or query.get("attempt_id")
+        attempt_id = attempt_vals[0] if attempt_vals else None
+        result = self.queue.timeline(
+            shard_id, after=after, limit=limit, attempt_id=attempt_id
+        )
         self._send_json(200, result)
 
     def _get_index(self, shard_id: str) -> None:

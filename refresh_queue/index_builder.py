@@ -206,11 +206,19 @@ def build_index(
     out_path: str,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     on_progress: Callable[[int], None] | None = None,
+    on_stage: Callable[[str, str, dict], None] | None = None,
 ) -> BuildStats:
     """Build the index for ``(shard_id, version)`` into ``out_path``.
 
     At no point does the in-memory write buffer exceed ``chunk_size`` postings.
+    ``on_stage(phase, stage, payload)`` (when given) marks the three visible
+    build phases — ``read_source``, ``merge`` and ``write_blocks`` — each with
+    an ``enter`` and ``exit`` call, so a worker can publish a stage timeline.
     """
+    def stage(phase: str, name: str, payload: dict | None = None) -> None:
+        if on_stage is not None:
+            on_stage(phase, name, payload or {})
+
     if chunk_size < 1:
         raise ValueError("chunk_size must be >= 1")
     workdir = os.path.dirname(os.path.abspath(out_path))
@@ -231,6 +239,7 @@ def build_index(
         buf.clear()
 
     try:
+        stage("enter", "read_source", {"chunk_size": chunk_size})
         for doc in iter_source_docs(source_root, shard_id, version):
             stats.source_docs += 1
             if on_progress is not None:
@@ -242,8 +251,12 @@ def build_index(
                 if len(buf) >= chunk_size:
                     spill()
         spill()
+        stage("exit", "read_source", {"source_docs": stats.source_docs})
         stats.runs = len(runs)
+        stage("enter", "merge", {"runs": stats.runs})
         runs = _reduce_runs(runs, workdir, counter)
+        stage("exit", "merge", {"runs": len(runs)})
+        stage("enter", "write_blocks", {"chunk_size": chunk_size})
         _write_final(
             _merge_aggregate(runs) if runs else iter(()),
             out_path,
@@ -252,6 +265,11 @@ def build_index(
             chunk_size,
             stats,
         )
+        stage("exit", "write_blocks", {
+            "blocks": stats.blocks,
+            "postings": stats.postings,
+            "bytes_written": stats.bytes_written,
+        })
     finally:
         for p in runs:
             try:

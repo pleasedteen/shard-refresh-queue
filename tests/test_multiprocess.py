@@ -479,6 +479,282 @@ def scenario_large_index(root: str) -> Report:
 # ======================================================================
 # Runner
 # ======================================================================
+def _types(events: list[dict], attempt_id: str | None = None) -> list[str]:
+    if attempt_id is not None:
+        events = [e for e in events if e["attempt_id"] == attempt_id]
+    return [e["event_type"] for e in events]
+
+
+def _read_all_timeline(c: QueueClient, shard: str) -> dict:
+    """Page through the whole timeline using the resumable seq cursor."""
+    after = 0
+    all_events: list[dict] = []
+    page = None
+    for _ in range(100):
+        page = c.timeline(shard, after=after, limit=64)
+        all_events.extend(page["events"])
+        after = page["next_after"]
+        if not page["has_more"]:
+            break
+    assert page is not None
+    page["events"] = all_events
+    return page
+
+
+def scenario_timeline_restart_backfill(root: str) -> Report:
+    """Stages survive a reporting outage and backfill onto the same attempt;
+    the timeline cursor resumes across a queue restart."""
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    generate_source(paths.source, ["a"], [1], docs_per_version=400)
+    srv = QueueProcess(paths, capacity=4, lease_ttl_ms=30000)
+    url = srv.start()
+    c = QueueClient(url)
+    procs = []
+    try:
+        c.submit("r-a", "a", 1)
+        rep = os.path.join(root, "w-backfill.json")
+        # 400 docs * 12 ms ~= 14 s of build: still running through the ~4 s
+        # queue outage, and well inside the 30 s lease, so the same worker
+        # survives and commits on the original attempt after restart.  The
+        # worker follows the restarted queue's new ephemeral port via the
+        # shared ready file (--url-file).
+        w = start_worker(url, paths, paths.source, "backfiller", chunk_size=8,
+                         report_path=rep, build_delay_ms=12.0,
+                         idle_timeout=60.0, drain=False)
+        procs.append(w)
+        wait_until(lambda: c.stats()["live_leases"] == 1, 10, desc="a leased")
+        first_lease = c.shard_state("a")["lease"]
+        r.check("worker holds a lease before outage", first_lease is not None)
+        attempt_id = c.timeline("a")["attempts"][0]["attempt_id"]
+
+        # Cursor position before the outage.
+        pre = c.timeline("a", after=0, limit=4)
+        cursor = pre["next_after"]
+        r.check("timeline already shows the attempt start",
+                "attempt_started" in _types(pre["events"]))
+
+        # Reporting channel goes hard-down (SIGKILL, no graceful close).
+        srv.kill()
+        time.sleep(1.5)  # worker keeps building, heartbeats and spooling stages
+        srv2 = QueueProcess(paths, capacity=4, lease_ttl_ms=30000,
+                            log_path=os.path.join(root, "server2.log"))
+        url2 = srv2.start()
+        c2 = QueueClient(url2)
+        r.check("restarted queue is reachable at its new address", bool(url2))
+        # The ready file the worker watches now points at the new instance.
+        ready_url = json.load(open(paths.ready))["url"]
+        r.eq("ready file advertises the restarted URL", ready_url, url2)
+        procs_2 = []
+        try:
+            # The same lease is still valid after restart (20 s ttl).
+            st = c2.shard_state("a")
+            r.eq("lease survives queue restart",
+                 (st["lease"] or {}).get("worker_id"), "backfiller")
+
+            # The old cursor keeps reading subsequent events, none repeated.
+            resumed = c2.timeline("a", after=cursor, limit=256)
+            r.check("resume returns only newer seqs",
+                    all(e["seq"] > cursor for e in resumed["events"]))
+
+            wait_until(lambda: c2.shard_state("a")["published_version"] == 1,
+                       25, desc="a published after restart")
+            tl = _read_all_timeline(c2, "a")
+            events = tl["events"]
+            r.check("seqs are gap-free and ordered",
+                    [e["seq"] for e in events] == list(range(1, len(events) + 1)),
+                    f"seqs={[e['seq'] for e in events]}")
+
+            # Exactly one attempt: the backfilled stages belong to the original.
+            r.eq("backfill stays on the original attempt",
+                 [a["attempt_id"] for a in tl["attempts"]], [attempt_id])
+            r.eq("original attempt reached published terminal state",
+                 tl["attempts"][0]["outcome"], "published")
+
+            types = _types(events, attempt_id)
+            for stage in ("read_source", "merge", "write_blocks"):
+                r.check(f"timeline contains {stage} stages",
+                        any(e["event_type"].startswith("stage_")
+                            and e["payload"].get("stage") == stage for e in events))
+            enter_order = [
+                e["payload"].get("stage") for e in events
+                if e["event_type"] == "stage_enter"
+            ]
+            r.check("stage order is read_source -> merge -> write_blocks",
+                    enter_order == ["read_source", "merge", "write_blocks"],
+                    f"order={enter_order}")
+            r.check("queue confirmation closes the attempt",
+                    types[-1] == "index_published")
+
+            # Backfilled worker events were recorded after they happened.
+            late = [e for e in events
+                    if e["source"] == "worker" and e["recorded_ms"] > e["event_ms"]]
+            r.check("backfilled stages show recorded_ms > event_ms",
+                    len(late) >= 1, f"{len(late)} late events")
+
+            # Cursor resume from a middle position returns a strict tail.
+            mid = events[len(events) // 2]["seq"]
+            tail = c2.timeline("a", after=mid)
+            r.check("cursor tail is strictly after the cursor",
+                    all(e["seq"] > mid for e in tail["events"]) and tail["events"])
+
+            repd = json.load(open(rep))
+            r.eq("worker attributes its publication to the original attempt",
+                 repd["published"][0]["attempt_id"], attempt_id)
+            r.check("worker actually sent stage events after recovery",
+                    repd["stage_events_sent"] >= 6)
+            r.eq("no stage events were dropped", repd["stage_events_dropped"], 0)
+        finally:
+            srv = srv2
+            c = c2
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        srv.stop()
+    return r
+
+
+def scenario_timeline_takeover_and_terminal(root: str) -> Report:
+    """Lease-expiry takeover, build errors, rejected/superseded commits and the
+    rule that late stages only fill history and never change a terminal state."""
+    r = Report()
+    paths = HarnessPaths(root)
+    paths.ensure()
+    generate_source(paths.source, ["a", "b", "c"], [1, 2, 3], docs_per_version=60)
+    srv = QueueProcess(paths, capacity=6, lease_ttl_ms=900)
+    url = srv.start()
+    c = QueueClient(url)
+    procs = []
+    try:
+        # --- a: slow worker loses its lease; another process takes over ----
+        c.submit("r-a", "a", 1)
+        rep1 = os.path.join(root, "slow.json")
+        slow = start_worker(url, paths, paths.source, "slowpoke", chunk_size=8,
+                            report_path=rep1, build_delay_ms=30.0,
+                            idle_timeout=30.0, drain=False)
+        procs.append(slow)
+        wait_until(lambda: c.stats()["live_leases"] == 1, 10, desc="a leased")
+        first = c.timeline("a")["attempts"][0]
+        # Hard-kill mid-build: its lease ages out and another worker takes over.
+        slow.kill()
+        slow.wait(timeout=10)
+        wait_until(lambda: c.shard_state("a")["lease"] is None, 8,
+                   desc="slow lease expiry")
+        rep2 = os.path.join(root, "taker.json")
+        start_worker(url, paths, paths.source, "taker", chunk_size=32,
+                     report_path=rep2).wait(timeout=30)
+
+        tl = _read_all_timeline(c, "a")
+        attempts = tl["attempts"]
+        r.eq("takeover creates a second attempt", len(attempts), 2)
+        r.eq("first attempt is expired", attempts[0]["outcome"], "expired")
+        r.eq("takeover attempt is published", attempts[1]["outcome"], "published")
+        t1, t2 = (a["attempt_id"] for a in attempts)
+        r.check("lease_expired event recorded on the first attempt",
+                "lease_expired" in _types(tl["events"], t1))
+        r.check("takeover attempt has its own start event",
+                "attempt_started" in _types(tl["events"], t2))
+        # Per-attempt filter scopes the timeline to one build.
+        scoped = c.timeline("a", attempt_id=t2)
+        r.check("attempt-scoped timeline only contains that attempt",
+                all(e["attempt_id"] == t2 for e in scoped["events"]))
+        r.check("published index is the takeover build",
+                c.shard("a")["version"] == 1)
+
+        # --- b: an expired lease's late commit is rejected with 410 --------
+        c.submit("r-b", "b", 1)
+        lease = c.claim("late")
+        staged = os.path.join(paths.staging, f"{lease['token'][:8]}-b-v1-late.part")
+        build_index(paths.source, "b", 1, staged, chunk_size=16)
+        time.sleep(1.2)  # let the lease expire; no other worker claims yet
+        r.eq("lease expired but not yet reaped",
+             c.shard_state("b")["lease"], None)
+        try:
+            c.commit(lease["token"], staged)
+            rejected = False
+        except ClientError as e:
+            rejected = e.status == 410
+        r.check("late commit rejected with 410", rejected)
+        tlb = _read_all_timeline(c, "b")
+        b_attempt = tlb["attempts"][0]
+        r.check("commit_rejected appears on the timeline",
+                "commit_rejected" in _types(tlb["events"], b_attempt["attempt_id"]))
+        r.eq("rejected attempt is in rejected terminal state",
+             b_attempt["outcome"], "rejected")
+        # A late stage report after the rejection fills history only.
+        ack = c.report_events(lease["token"], [{
+            "event_type": "stage_exit",
+            "event_ms": int(time.time() * 1000) - 5000,
+            "payload": {"stage": "read_source", "source_docs": 60},
+        }])
+        r.eq("late report accepted but outcome unchanged",
+             (ack["accepted"], ack["outcome"], ack["terminal"]),
+             (1, "rejected", True))
+        tlb2 = _read_all_timeline(c, "b")
+        r.eq("terminal state still rejected after late stage",
+             tlb2["attempts"][0]["outcome"], "rejected")
+        r.check("late stage appended to history",
+                any(e["event_type"] == "stage_exit" for e in tlb2["events"]))
+        # The shard's actual state is still governed by the queue, not reports.
+        r.eq("rejected attempt never published b",
+             c.shard_state("b")["published_version"], -1)
+        # Now a fresh worker claims the dead shard.  Its claim reaps the expired
+        # lease row; the rejected attempt keeps its rejected outcome (terminal
+        # states are immutable) and the new attempt publishes b.
+        start_worker(url, paths, paths.source, "taker-b", chunk_size=32).wait(timeout=30)
+        r.eq("b eventually published by a fresh attempt", c.shard("b")["version"], 1)
+        tlb3 = _read_all_timeline(c, "b")
+        first_b, second_b = tlb3["attempts"]
+        r.eq("rejected outcome stays terminal after takeover",
+             first_b["outcome"], "rejected")
+        r.eq("new attempt publishes b", second_b["outcome"], "published")
+        r.check("history retains the rejection on the original attempt",
+                "commit_rejected" in _types(tlb3["events"], first_b["attempt_id"]))
+
+        # --- c: build failure is distinguishable; superseded commit --------
+        c.submit("r-c", "c", 1)
+        lc = c.claim("failing")
+        # Worker-style build_failed report, then the worker releases the lease.
+        c.report_events(lc["token"], [{
+            "event_type": "build_failed",
+            "event_ms": int(time.time() * 1000),
+            "payload": {"error": "ValueError", "message": "boom"},
+        }])
+        c.release(lc["token"])
+        tlc = _read_all_timeline(c, "c")
+        r.check("build_failed event is on the timeline",
+                "build_failed" in _types(tlc["events"], lc["token"]))
+        r.eq("released attempt keeps released outcome despite build_failed",
+             tlc["attempts"][0]["outcome"], "released")
+
+        # Invalid reports are refused rather than corrupting the timeline.
+        try:
+            c.report_events(lc["token"], [{"event_type": "stage_enter",
+                                           "payload": {"stage": "nope"}}])
+            bad = False
+        except ClientError as e:
+            bad = e.status == 409
+        r.check("unknown stage refused with 409", bad)
+        try:
+            c.report_events("deadbeef" * 8, [{"event_type": "stage_enter",
+                                              "payload": {"stage": "merge"}}])
+            missing = False
+        except ClientError as e:
+            missing = e.status == 404
+        r.check("unknown attempt refused with 404", missing)
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        srv.stop()
+    return r
+
+
+# ======================================================================
+# Runner
+# ======================================================================
 SCENARIOS = [
     ("duplicate / reordered notifications + capacity", scenario_admission),
     ("multi-process workers with mid-flight versions", scenario_concurrent_workers),
@@ -486,6 +762,8 @@ SCENARIOS = [
     ("paused worker does not block others", scenario_pause_isolation),
     ("queue SIGKILL + restart recovery", scenario_crash_restart),
     ("large index: block-wise, bounded memory, full download", scenario_large_index),
+    ("timeline backfill across queue restart, cursor resume", scenario_timeline_restart_backfill),
+    ("timeline takeover, build errors, terminal-state immutability", scenario_timeline_takeover_and_terminal),
 ]
 
 

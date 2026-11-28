@@ -45,6 +45,7 @@ def _cmd_worker(args) -> int:
         build_delay_ms=args.build_delay_ms,
         drain=args.drain,
         report_file=args.report_file,
+        url_file=args.url_file,
     )
     report = Worker(cfg).run()
     if args.json:
@@ -107,6 +108,42 @@ def _cmd_stats(args) -> int:
     return 0
 
 
+def _cmd_timeline(args) -> int:
+    from .client import ClientError, QueueClient
+
+    client = QueueClient(args.url)
+    after = args.after
+    pages = 0
+    out: list[dict] = []
+    attempts: list[dict] = []
+    try:
+        while True:
+            page = client.timeline(
+                args.shard, after=after, limit=args.limit, attempt_id=args.attempt
+            )
+            out.extend(page["events"])
+            attempts = page["attempts"]
+            after = page["next_after"]
+            pages += 1
+            if not args.follow or not page["has_more"] or pages >= args.max_pages:
+                break
+        print(json.dumps(
+            {
+                "shard_id": args.shard,
+                "next_after": after,
+                "has_more": page["has_more"],
+                "attempts": attempts,
+                "events": out,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ))
+    except ClientError as e:
+        print(json.dumps({"error": e.payload}, indent=2))
+        return 2
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="refresh_queue")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -136,6 +173,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="exit as soon as a claim finds no work")
     w.add_argument("--report-file", default=None,
                    help="atomically write a JSON report after every publication")
+    w.add_argument("--url-file", default=None,
+                   help="re-read the queue URL from this ready file after failures"
+                        " (survives a queue restart on a new port)")
     w.add_argument("--json", action="store_true")
     w.set_defaults(func=_cmd_worker)
 
@@ -155,6 +195,22 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stats", help="queue statistics")
     st.add_argument("--url", required=True)
     st.set_defaults(func=_cmd_stats)
+
+    tl = sub.add_parser(
+        "timeline",
+        help="read a shard's build-attempt timeline from a seq cursor",
+    )
+    tl.add_argument("--url", required=True)
+    tl.add_argument("--shard", required=True)
+    tl.add_argument("--after", type=int, default=0,
+                    help="resume cursor (next_after from a previous call)")
+    tl.add_argument("--limit", type=int, default=200)
+    tl.add_argument("--attempt", default=None,
+                    help="filter to one build attempt id (lease token)")
+    tl.add_argument("--follow", action="store_true",
+                    help="page through the whole timeline up to --max-pages")
+    tl.add_argument("--max-pages", type=int, default=100)
+    tl.set_defaults(func=_cmd_timeline)
     return p
 
 

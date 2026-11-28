@@ -63,6 +63,46 @@ CREATE TABLE IF NOT EXISTS meta (
     key                 TEXT PRIMARY KEY,
     value               TEXT NOT NULL
 );
+
+/*
+ * One row per build attempt (a claim == an attempt, identified by the lease
+ * token).  ``outcome`` is only ever changed by queue-side lease/commit
+ * transitions, never by worker-reported events, so a late backfill can append
+ * history without mutating a finished attempt's terminal state.
+ */
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id          TEXT PRIMARY KEY,
+    shard_id            TEXT NOT NULL,
+    version             INTEGER NOT NULL,
+    worker_id           TEXT NOT NULL,
+    outcome             TEXT NOT NULL,
+    created_ms          INTEGER NOT NULL,
+    updated_ms          INTEGER NOT NULL
+);
+
+/*
+ * Append-only timeline.  ``seq`` is a durable AUTOINCREMENT cursor: after a
+ * queue restart, readers resume from the last seq they saw and never miss or
+ * re-read events, including stages backfilled by workers during the outage.
+ * ``event_ms`` is when the event happened (worker clock for worker events),
+ * ``recorded_ms`` is when the queue persisted it, so late reports are visible
+ * as such.
+ */
+CREATE TABLE IF NOT EXISTS attempt_events (
+    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id          TEXT NOT NULL,
+    shard_id            TEXT NOT NULL,
+    event_type          TEXT NOT NULL,
+    event_ms            INTEGER NOT NULL,
+    recorded_ms         INTEGER NOT NULL,
+    source              TEXT NOT NULL,
+    payload             TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_shard_seq
+    ON attempt_events(shard_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_attempt_seq
+    ON attempt_events(attempt_id, seq);
 """
 
 BUSY_TIMEOUT_MS = 30_000

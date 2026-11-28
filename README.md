@@ -34,6 +34,10 @@ python3 -m refresh_queue worker --url "$URL" --source /tmp/rq-demo/source \
 
 # 查询当前已发布版本，并完整下载索引
 python3 -m refresh_queue query --url "$URL" --shard shard-a --download /tmp/rq-demo/shard-a.idx
+
+# 值班排障：按分片查看每次构建尝试的阶段时间线（--after 用上一次的 next_after 续读）
+python3 -m refresh_queue timeline --url "$URL" --shard shard-a --follow
+python3 -m refresh_queue timeline --url "$URL" --shard shard-a --after 8 --limit 100
 ```
 
 ## 2. 运行测试（可重跑，80 秒预算）
@@ -42,7 +46,7 @@ python3 -m refresh_queue query --url "$URL" --shard shard-a --download /tmp/rq-d
 python3 tests/test_multiprocess.py
 ```
 
-一条命令跑完所有多进程场景，输出每条断言的可读结果与总耗时（本机约 5–6 秒，远低于 80 秒）。
+一条命令跑完所有多进程场景，输出每条断言的可读结果与总耗时（本机约 14 秒，远低于 80 秒）。
 每次运行使用新的临时目录，可反复重跑；从任意工作目录执行均可。任何失败或总耗时超过 80 秒
 都会返回非零退出码。快速语义单测：
 
@@ -58,13 +62,13 @@ python3 -m unittest discover -s tests -p 'test_unit.py' -v
 | `refresh_queue/core.py` | 队列语义：受理、容量、领取/续租/提交、过期拒绝、发布、查询 |
 | `refresh_queue/index_builder.py` | 有界内存索引构建：分块排序落盘、多路归并、分块文件格式与读取器 |
 | `refresh_queue/server.py` | 线程化 HTTP 前端（每个请求独立连接，互不阻塞） |
-| `refresh_queue/worker.py` | 工作进程：领取 → 心跳续租 → 构建 → 提交；暂停与丢失处理 |
-| `refresh_queue/client.py` | HTTP 客户端（含索引流式下载） |
-| `refresh_queue/cli.py` | `serve` / `worker` / `submit` / `query` / `stats` 子命令 |
+| `refresh_queue/worker.py` | 工作进程：领取 → 心跳续租 → 构建 → 提交；暂停与丢失处理；阶段时间线异步上报 |
+| `refresh_queue/client.py` | HTTP 客户端（含索引流式下载、事件上报、时间线游标拉取） |
+| `refresh_queue/cli.py` | `serve` / `worker` / `submit` / `query` / `stats` / `timeline` 子命令 |
 | `fixtures/harness.py` | 确定性源数据生成、参考实现、进程编排 |
 | `fixtures/make_fixtures.py` | 生成演示源数据 |
-| `tests/test_unit.py` | 19 个快速语义单测（无子进程） |
-| `tests/test_multiprocess.py` | 6 个多进程端到端场景 |
+| `tests/test_unit.py` | 28 个快速语义单测（无子进程） |
+| `tests/test_multiprocess.py` | 8 个多进程端到端场景 |
 
 ## 4. 核心语义
 
@@ -99,10 +103,28 @@ python3 -m unittest discover -s tests -p 'test_unit.py' -v
   `X-Published-Version` / `X-Index-Size` / `X-Index-SHA256`。
 
 ### 崩溃恢复
-- 所有状态（目标、发布指针、请求、租约、meta）都在 SQLite 中，队列进程被强杀后重启即可恢复。
+- 所有状态（目标、发布指针、请求、租约、meta、尝试时间线）都在 SQLite 中，队列进程被强杀后重启即可恢复。
 - 重启只继续派发“仍欠更新且当前无有效租约”的分片；重启后仍有效的租约可继续续租并提交。
 - 启动时清理 staging 中无对应有效租约的孤儿临时文件；已发布索引不受影响。领取时也会回收过期租约
   留下的暂存文件。
+
+### 构建尝试时间线（值班排障）
+每次 `claim` 都会开启一个**构建尝试（attempt，id 即租约 token）**，其生命周期与事件落在两张
+SQLite 表中：`attempts`（尝试及队列权威终态）和 `attempt_events`（追加事件日志，`seq` 为持久
+自增游标）。值班可按分片、按尝试查询每次构建实际进入的读源（`read_source`）、归并（`merge`）、
+写块（`write_blocks`）阶段，以及构建报错、租约到期接手、队列确认发布等事件。
+
+- **终态由队列权威维护**，worker 上报只追加历史：`running` → `published` / `rejected` /
+  `superseded` / `expired` / `released`。已结束尝试的终态不会被任何迟到事件改写；当前状态以
+  队列确认的发布与租约结果为准。
+- **阶段上报与心跳/构建/提交解耦**：worker 用独立守护线程 + 有界本地缓冲上报。上报通道卡住时
+  （队列宕机或 HTTP 挂起），续租、发布和接下一单都不受影响；事件带原始时间戳留在本地，通道
+  恢复后补报，队列按 `event_ms`（发生时刻）与 `recorded_ms`（入库时刻）落库，可识别迟到补报。
+- **重启续读**：`seq` 是持久 AUTOINCREMENT，队列重启后查询端用上次返回的 `next_after` 游标即可
+  读到后续全部事件（含停机期间补报的阶段），不丢不重。
+- 事件类型：队列侧 `attempt_started` / `lease_expired` / `lease_released` / `commit_rejected` /
+  `commit_superseded` / `index_published`；worker 侧 `stage_enter` / `stage_exit`（payload 带
+  `stage`）/ `build_failed`。
 
 ## 5. HTTP 接口
 
@@ -114,8 +136,10 @@ python3 -m unittest discover -s tests -p 'test_unit.py' -v
 | `POST` | `/v1/leases/{token}/renew` | 续租 |
 | `POST` | `/v1/leases/{token}/release` | 主动释放 |
 | `POST` | `/v1/leases/{token}/commit` | 提交暂存索引 `{staged_path}` |
+| `POST` | `/v1/attempts/{token}/events` | 追加 worker 阶段事件 `{events:[{event_type,event_ms,payload}]}` |
 | `GET`  | `/v1/shards/{shard}` | 当前已发布版本与元数据 |
 | `GET`  | `/v1/shards/{shard}/state` | 目标版本、发布版本、当前租约 |
+| `GET`  | `/v1/shards/{shard}/timeline?after=&limit=&attempt=` | 构建尝试时间线（游标续读，可按尝试过滤） |
 | `GET`  | `/v1/shards/{shard}/index` | 完整索引（流式） |
 | `GET`  | `/v1/pending` | 仍欠更新的分片 |
 | `GET`  | `/v1/stats` | 分片数、欠更新数、有效租约数、名额占用 |
@@ -147,7 +171,8 @@ python3 -m unittest discover -s tests -p 'test_unit.py' -v
 
 `worker`：`--chunk-size`（构建缓冲/块大小）、`--jobs`（最多处理数）、`--drain`（无活即退出）、
 `--idle-timeout`（空闲退出秒数）、`--pause-dir`（出现 `<shard>.pause` 即暂停写产物但继续续租）、
-`--build-delay-ms`（模拟慢构建）、`--report-file`（原子写出的 JSON 报告）。
+`--build-delay-ms`（模拟慢构建）、`--report-file`（原子写出的 JSON 报告）、
+`--url-file`（从 ready 文件重新解析队列地址，队列换端口重启后自动跟随）。
 
 ## 8. 测试覆盖
 
@@ -161,5 +186,12 @@ python3 -m unittest discover -s tests -p 'test_unit.py' -v
 5. **队列强杀 + 重启**：恢复目标、已发布索引（sha256 一致）与未到期租约；只派发仍欠更新且可领取的分片；
    飞行中的租约在重启后仍可提交。
 6. **大索引**：块数 > 100、构建缓冲 ≤ chunk、HTTP 完整下载且校验和/内容与参考一致。
+7. **时间线补报 + 重启游标续读**：构建中强杀队列，worker 继续构建/缓冲阶段事件；同 URL 重启后在原
+   尝试上补报全部读源/归并/写块阶段并完成发布，`seq` 无空洞、游标续读不丢不重，补报事件
+   `recorded_ms > event_ms`。
+8. **接手 / 构建报错 / 终态不可变**：慢 worker 被强杀后租约到期、新尝试接手；过期提交 410 并留
+   `commit_rejected`；迟到阶段只补历史、不改已结束尝试的终态；`build_failed` 与权威终态可区分；
+   非法事件 409、未知尝试 404。
 
-另含 19 个单测覆盖受理、容量、租约令牌唯一、过期拒绝、覆盖竞态、恢复与有界缓冲。
+另含 28 个单测覆盖受理、容量、租约令牌唯一、过期拒绝、覆盖竞态、恢复、有界缓冲，以及时间线
+尝试生命周期、游标续读、终态不可变、事件校验和上报线程隔离（上报卡死不阻塞构建）。

@@ -13,7 +13,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fixtures.harness import expected_postings, generate_source, index_postings
 from refresh_queue.core import RefreshQueue
-from refresh_queue.errors import LeaseLost, NotFound, RequestRejected
+from refresh_queue.errors import (
+    Conflict,
+    LeaseLost,
+    NotFound,
+    RequestRejected,
+)
 from refresh_queue.index_builder import build_index
 
 
@@ -295,6 +300,190 @@ class PersistenceTests(QueueTestBase):
         lease = q2.claim("w2")
         self.assertIsNotNone(lease)
         q2.store.close()
+
+
+class TimelineTests(QueueTestBase):
+    def _attempt_id(self, q: RefreshQueue, shard: str = "a") -> str:
+        return q.timeline(shard)["attempts"][0]["attempt_id"]
+
+    def test_claim_opens_attempt_and_publish_closes_it(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        tl = self.q.timeline("a")
+        self.assertEqual([a["outcome"] for a in tl["attempts"]], ["running"])
+        self.assertEqual(tl["events"][0]["event_type"], "attempt_started")
+        self.assertEqual(tl["events"][0]["source"], "queue")
+        self.build_and_commit(self.q, lease)
+        tl2 = self.q.timeline("a")
+        self.assertEqual(tl2["attempts"][0]["outcome"], "published")
+        self.assertTrue(tl2["attempts"][0]["terminal"])
+        self.assertEqual(tl2["events"][-1]["event_type"], "index_published")
+
+    def test_worker_events_append_and_resume_from_cursor(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        aid = lease.token
+        for stage in ("read_source", "merge", "write_blocks"):
+            self.q.record_worker_events(aid, [{
+                "event_type": "stage_enter",
+                "event_ms": 1000,
+                "payload": {"stage": stage},
+            }])
+        page = self.q.timeline("a", after=0, limit=2)
+        self.assertTrue(page["has_more"])
+        self.assertEqual(len(page["events"]), 2)
+        cursor = page["next_after"]
+        rest = self.q.timeline("a", after=cursor, limit=64)
+        self.assertTrue(all(e["seq"] > cursor for e in rest["events"]))
+        full = self.q.timeline("a", limit=64)
+        self.assertEqual(
+            [e["seq"] for e in full["events"]],
+            list(range(1, len(full["events"]) + 1)),
+        )
+        # Attempt-scoped query.
+        scoped = self.q.timeline("a", attempt_id=aid)
+        self.assertTrue(all(e["attempt_id"] == aid for e in scoped["events"]))
+
+    def test_late_worker_events_never_change_terminal_state(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        self.build_and_commit(self.q, lease)
+        self.assertEqual(self.q.timeline("a")["attempts"][0]["outcome"], "published")
+        ack = self.q.record_worker_events(lease.token, [{
+            "event_type": "stage_exit",
+            "event_ms": 1,  # deliberately ancient timestamp
+            "payload": {"stage": "merge", "runs": 3},
+        }])
+        self.assertTrue(ack["terminal"])
+        self.assertEqual(ack["outcome"], "published")
+        tl = self.q.timeline("a")
+        self.assertEqual(tl["attempts"][0]["outcome"], "published")
+        late = [e for e in tl["events"] if e["event_type"] == "stage_exit"]
+        self.assertEqual(len(late), 1)
+        self.assertEqual(late[0]["event_ms"], 1)
+        self.assertGreaterEqual(late[0]["recorded_ms"], late[0]["event_ms"])
+
+    def test_invalid_worker_events_are_refused(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        with self.assertRaises(Conflict):
+            self.q.record_worker_events(lease.token, [
+                {"event_type": "stage_enter", "payload": {"stage": "bogus"}}
+            ])
+        with self.assertRaises(Conflict):
+            self.q.record_worker_events(lease.token, [
+                {"event_type": "not_a_real_event", "payload": {}}
+            ])
+        with self.assertRaises(NotFound):
+            self.q.record_worker_events("deadbeef" * 8, [
+                {"event_type": "stage_enter", "payload": {"stage": "merge"}}
+            ])
+        # Refused batches append nothing.
+        types_ = [e["event_type"] for e in self.q.timeline("a")["events"]]
+        self.assertNotIn("not_a_real_event", types_)
+
+    def test_expired_commit_records_rejection_then_takeover_publishes(self):
+        q = self.make_queue(ttl=250)
+        q.submit("r1", "a", 1)
+        first = q.claim("w1")
+        staged = os.path.join(self.tmp, "staging", f"{first.token[:8]}-a.part")
+        build_index(self.source, "a", 1, staged, chunk_size=16)
+        time.sleep(0.4)
+        with self.assertRaises(LeaseLost):
+            q.commit(first.token, staged)
+        tl = q.timeline("a")
+        self.assertEqual(tl["attempts"][0]["outcome"], "rejected")
+        self.assertIn("commit_rejected", [e["event_type"] for e in tl["events"]])
+        # A late stage still appends but cannot resurrect the attempt.
+        q.record_worker_events(first.token, [{
+            "event_type": "stage_enter", "payload": {"stage": "read_source"}
+        }])
+        self.assertEqual(q.timeline("a")["attempts"][0]["outcome"], "rejected")
+        second = q.claim("w2")
+        self.assertNotEqual(second.token, first.token)
+        res = self.build_and_commit(q, second)
+        self.assertEqual(res["status"], "published")
+        tl2 = q.timeline("a")
+        # The rejected attempt is immutable; the takeover is a fresh attempt.
+        self.assertEqual(
+            [a["outcome"] for a in tl2["attempts"]], ["rejected", "published"]
+        )
+        self.assertEqual(
+            [e["event_type"] for e in tl2["events"]].count("attempt_started"), 2
+        )
+        q.store.close()
+
+    def test_release_marks_attempt_released(self):
+        self.q.submit("r1", "a", 1)
+        lease = self.q.claim("w1")
+        self.q.release(lease.token)
+        tl = self.q.timeline("a")
+        self.assertEqual(tl["attempts"][0]["outcome"], "released")
+        self.assertIn("lease_released", [e["event_type"] for e in tl["events"]])
+
+
+class StageReporterTests(unittest.TestCase):
+    """The reporting thread must be fully decoupled from the build/heartbeat."""
+
+    def test_stuck_reporter_never_blocks_producers(self):
+        import queue as queue_mod
+        from refresh_queue.worker import MAX_PENDING_EVENTS, WorkerReport, _StageReporter
+
+        class _HangingClient:
+            def __init__(self):
+                self.calls = 0
+
+            def report_events(self, attempt_id, events):
+                self.calls += 1
+                raise ConnectionRefusedError("simulated dead queue")
+
+        stats = WorkerReport(worker_id="t")
+        rep = _StageReporter("http://127.0.0.1:1", stats)
+        rep._client = _HangingClient()  # type: ignore[assignment]
+        rep.start()
+        try:
+            # Far more events than the spool can hold: every producer call must
+            # still return promptly instead of blocking the build thread.
+            t0 = time.monotonic()
+            for i in range(MAX_PENDING_EVENTS * 3):
+                rep.report("att", {"event_type": "stage_enter",
+                                   "event_ms": i, "payload": {"stage": "merge"}})
+            self.assertLess(time.monotonic() - t0, 2.0)
+            # Overflow was counted, never raised into the build.
+            self.assertGreater(stats.stage_events_dropped, 0)
+            self.assertEqual(stats.stage_events_sent, 0)
+        finally:
+            # close() must also return in bounded time despite a dead channel.
+            t0 = time.monotonic()
+            rep.close()
+            self.assertLess(time.monotonic() - t0, 7.0)
+
+    def test_reporter_batches_valid_events_through_client(self):
+        from refresh_queue.worker import WorkerReport, _StageReporter
+
+        seen: list[tuple[str, list]] = []
+
+        class _OkClient:
+            def report_events(self, attempt_id, events):
+                seen.append((attempt_id, list(events)))
+                return {"accepted": len(events)}
+
+        stats = WorkerReport(worker_id="t")
+        rep = _StageReporter("http://127.0.0.1:1", stats)
+        rep._client = _OkClient()  # type: ignore[assignment]
+        rep.start()
+        try:
+            for i in range(5):
+                rep.report("att", {"event_type": "stage_exit",
+                                   "event_ms": i, "payload": {"stage": "merge"}})
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and stats.stage_events_sent < 5:
+                time.sleep(0.02)
+            self.assertEqual(stats.stage_events_sent, 5)
+            self.assertEqual(stats.stage_events_dropped, 0)
+            self.assertEqual(sum(len(b) for _, b in seen), 5)
+        finally:
+            rep.close()
 
 
 if __name__ == "__main__":

@@ -20,9 +20,26 @@ class ClientError(Exception):
 
 
 class QueueClient:
-    def __init__(self, base_url: str, timeout: float = 10.0):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str, timeout: float = 10.0, url_provider=None):
+        self._base_url = base_url.rstrip("/")
         self.timeout = timeout
+        # Optional callable returning the current base URL.  A queue restart
+        # may come back on a different ephemeral port; callers that survive the
+        # restart (workers) re-resolve through this provider before retrying.
+        self._url_provider = url_provider
+        if url_provider is not None:
+            self._base_url = (url_provider() or base_url).rstrip("/")
+
+    @property
+    def base_url(self) -> str:
+        if self._url_provider is not None:
+            try:
+                resolved = self._url_provider()
+                if resolved:
+                    self._base_url = resolved.rstrip("/")
+            except Exception:
+                pass
+        return self._base_url
 
     # -- low level -------------------------------------------------------
     def _request(self, method: str, path: str, body: dict | None = None) -> Any:
@@ -86,6 +103,28 @@ class QueueClient:
         return self._request(
             "POST", f"/v1/leases/{token}/commit", {"staged_path": staged_path}
         )
+
+    def report_events(self, attempt_id: str, events: list[dict]) -> dict:
+        """Append worker stage events to an attempt's timeline.
+
+        Failures are expected to be retried by the caller: a stuck reporting
+        channel must never interfere with heartbeats, commits or new claims.
+        """
+        return self._request(
+            "POST", f"/v1/attempts/{attempt_id}/events", {"events": events}
+        )
+
+    def timeline(
+        self,
+        shard_id: str,
+        after: int = 0,
+        limit: int = 200,
+        attempt_id: str | None = None,
+    ) -> dict:
+        qs = f"?after={int(after)}&limit={int(limit)}"
+        if attempt_id:
+            qs += f"&attempt={urllib.parse.quote(attempt_id)}"
+        return self._request("GET", f"/v1/shards/{shard_id}/timeline{qs}")
 
     def shard(self, shard_id: str) -> dict:
         return self._request("GET", f"/v1/shards/{shard_id}")
